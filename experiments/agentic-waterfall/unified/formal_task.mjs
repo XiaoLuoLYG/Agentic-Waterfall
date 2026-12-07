@@ -39,6 +39,65 @@ export function makeKuaiRecAcquirer(input,fetch){
   };
 }
 
+const KR_FLAGS=['is_click','is_like','is_hate','is_follow','is_comment','is_forward','is_profile_enter'];
+
+function compactKuaiRandRow(e){
+  const pl=e.payload||{};
+  const meta=pl.content_metadata||'';
+  const tag=/(?:^|;\s*)tag=([^;]*)/.exec(meta)?.[1]?.trim()||'';
+  const aid=/(?:^|;\s*)author_id=(\d+)/.exec(meta)?.[1]||'';
+  const flags=KR_FLAGS.filter(k=>pl[k]===1).map(k=>k.slice(3));
+  if(pl.is_rand===1)flags.push('rand');
+  const row=[
+    e.id,
+    String(e.occurred_at||'').slice(0,16),
+    Number(((pl.play_time_ms||0)/1000).toFixed(1)),
+    Number(((pl.duration_ms||0)/1000).toFixed(1)),
+    String(pl.caption_excerpt||'').trim(),
+    tag,
+    aid,
+    flags.join(',')
+  ];
+  const cover=String(pl.cover_excerpt||'').trim();
+  if(cover)row.push(cover);
+  return row;
+}
+
+export function formatKuaiRandPrompt(messages){
+  const user=messages?.at(-1);
+  if(!user||user.role!=='user'||typeof user.content!=='string')return;
+  const body=JSON.parse(user.content);
+  const events=body?.observation?.behavior_events;
+  const hasState=Array.isArray(body?.observation?.user_state?.records)&&body.observation.user_state.records.length>0;
+  const hasLookup=(body?.observation?.environment?.tool_results||[]).some(r=>r?.kind==='lookup_history'&&r?.status==='success');
+  if(Array.isArray(events)&&events.length){
+    if(hasState&&!hasLookup){
+      const recent=events.slice(-20).map(e=>[e?.payload?.long_view===1?1:0,...compactKuaiRandRow(e)]);
+      body.observation.behavior_events={
+        description:`Your user_state already summarizes the full ${events.length}-event history (use lookup_history if you need to recheck any earlier event). Below are the 20 most recent exposure events in chronological order. Columns: [long_view, id, occurred_at_utc, play_s, dur_s, caption, tags, author_id, active_flags, optional_cover].`,
+        total_events:events.length,
+        recent_20_events:recent
+      };
+    }else{
+      const lv1=[],lv0=[];
+      for(const e of events){
+        if(e?.payload?.long_view===1)lv1.push(compactKuaiRandRow(e));
+        else lv0.push(compactKuaiRandRow(e));
+      }
+      body.observation.behavior_events={
+        description:`All ${events.length} visible exposure events split by long_view outcome, each in chronological order. Columns: [id, occurred_at_utc, play_s, dur_s, caption, tags, author_id, active_flags, optional_cover]. Unlisted binary flags are 0. Use id to cite an event.`,
+        long_view_1_events:lv1,
+        long_view_0_events:lv0
+      };
+    }
+  }
+  const pool=body?.observation?.environment?.candidate_pool;
+  if(Array.isArray(pool)){
+    body.observation.environment.candidate_pool=pool.map(({candidate_index,content_hash,...rest})=>({...(candidate_index!==undefined?{candidate_index}:{}),...rest}));
+  }
+  user.content=JSON.stringify(body);
+}
+
 async function main(){
   const [taskPath,output,priorPath]=process.argv.slice(2);
   if(!taskPath||!output)throw Error('task_path and output required');
@@ -62,7 +121,7 @@ async function main(){
   // Match the demo decision allowance; this is a new protocol, not the old one-call MIND run.
   input.protocol={...input.protocol,delivery_scope:'offline_slate',max_model_calls:20,max_tool_calls:task.max_tool_calls??(task.dataset==='agentrecbench'?42:30),max_output_tokens:task.max_output_tokens??8192};
   const history=prepareHistory(input);input=history.input;
-  const result=await runEpisode(input,{experiment:task.dataset,modelCall:serial((request,options)=>callModel({...request,stream:task.model_streaming===true},{...options,thinkingMode:task.thinking_mode}),true),lookupHistory:history.lookupHistory,...(task.adapter_instructions===false?{}:{taskInstructions:taskInstructions(task,input)}),...(task.system_prompt_path?{systemPrompt:readFileSync(task.system_prompt_path,'utf8')}:{}),...(acquire?{acquire:serial(acquire)}:{})});
+  const result=await runEpisode(input,{experiment:task.dataset,modelCall:serial((request,options)=>{if(task.dataset==='kuairand')formatKuaiRandPrompt(request.messages);return callModel({...request,stream:task.model_streaming===true},{...options,thinkingMode:task.thinking_mode});},true),lookupHistory:history.lookupHistory,...(task.adapter_instructions===false?{}:{taskInstructions:taskInstructions(task,input)}),...(task.system_prompt_path?{systemPrompt:readFileSync(task.system_prompt_path,'utf8')}:{}),...(acquire?{acquire:serial(acquire)}:{})});
   result.preparation_tool_calls=(input.run_meta.candidate_details?.preloaded_requests||0)+(input.run_meta.user_evidence?.preloaded_requests||0);
   result.total_tool_calls=result.tool_calls+result.preparation_tool_calls;
   const temporary=output+'.tmp';

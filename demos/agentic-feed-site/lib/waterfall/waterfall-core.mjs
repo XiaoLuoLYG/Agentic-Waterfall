@@ -22,6 +22,16 @@ export function normalizeDecision(raw,candidates=[]) {
   if(Array.isArray(decision?.actions))for(const a of decision.actions) {
     if(!a||typeof a!=='object')continue;
     for(const field of ['evidence_refs','depends_on'])if(a[field]===undefined){a[field]=[];repairs.push({action_id:a.action_id,field,operation:'missing_optional_array_to_empty'});}
+    const scores=a.arguments?.candidate_scores;
+    if(a.kind==='recommend'&&!a.arguments?.ordered_item_ids&&!a.arguments?.ordered_candidate_indices&&Array.isArray(scores)&&scores.length){
+      const parsed=scores.map((entry,pos)=>Array.isArray(entry)?{idx:entry[0],score:Number(entry[1]),pos}:{idx:entry?.candidate_index,score:Number(entry?.score),pos});
+      if(parsed.every(item=>Number.isInteger(item.idx)&&Number.isFinite(item.score))){
+        parsed.sort((x,y)=>y.score-x.score||x.idx-y.idx||x.pos-y.pos);
+        a.arguments.ordered_candidate_indices=parsed.map(item=>item.idx);
+        delete a.arguments.candidate_scores;
+        repairs.push({action_id:a.action_id,field:'candidate_scores',operation:'candidate_scores_to_indices'});
+      }
+    }
     const indices=a.arguments?.ordered_candidate_indices;
     if(a.kind==='recommend'&&!a.arguments?.ordered_item_ids&&Array.isArray(indices)){
       const byIndex=new Map(candidates.map((candidate,index)=>[candidate.candidate_index??index+1,candidate.id]));
@@ -418,7 +428,8 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
       partialAttempted=true;partialTask=perform(undefined,true).catch(error=>{const call=modelCalls.findLast(entry=>entry.context?.other_acquisitions_pending);if(call&&!call.error)call.error=error.message;});
     }
   }});
-  const messagesFor=(observation,context,extra='')=>[{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation,context:{...context,...(taskInstructions?{task_instructions:taskInstructions}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:observation.environment.candidate_pool.length,recommendation_contract:{order_field:'ordered_candidate_indices',count:observation.environment.recommendation_constraints.require_full_ranking?observation.environment.candidate_pool.length:runtime.protocol.top_k,delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'},recommendation:`${observation.environment.recommendation_constraints.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'} Use only allowed_candidate_indices for ordered_candidate_indices. ${observation.environment.recommendation_constraints.require_full_ranking?'Include every listed candidate index exactly once.':'Follow top_k for the delivery count.'} Return complete action JSON.`}}})}];
+  const useScores=taskInstructions?.recommendation?.order_field==='candidate_scores';
+  const messagesFor=(observation,context,extra='')=>[{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation,context:{...context,...(taskInstructions?{task_instructions:taskInstructions}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:observation.environment.candidate_pool.length,recommendation_contract:useScores?{order_field:'candidate_scores',count:observation.environment.candidate_pool.length,delivery:['replace_pending','append'],instruction:'Return candidate_scores as compact [candidate_index, score] integer pairs in sequential order [[1,s1],[2,s2],...,[N,sN]] (score 0-100, spread apart to avoid ties, no reason strings). Supply delivery explicitly. The runtime sorts by descending score.'}:{order_field:'ordered_candidate_indices',count:observation.environment.recommendation_constraints.require_full_ranking?observation.environment.candidate_pool.length:runtime.protocol.top_k,delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'},recommendation:`${observation.environment.recommendation_constraints.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'} ${useScores?'Score every allowed candidate_index 1..N once as [candidate_index, score] in candidate_scores.':'Use only allowed_candidate_indices for ordered_candidate_indices. '+(observation.environment.recommendation_constraints.require_full_ranking?'Include every listed candidate index exactly once.':'Follow top_k for the delivery count.')} Return complete action JSON.`}}})}];
   async function requestDecision(observation,context,extra){
     const feedback=formatFeedback,messages=messagesFor(observation,context,extra);
     const entry={input:observation,context,messages};modelCalls.push(entry);let receipt;
