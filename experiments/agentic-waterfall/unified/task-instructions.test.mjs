@@ -26,33 +26,38 @@ test('statistics count exposure, preserve duplicates and distinguish strict >2 f
  assert.equal(result.all.observed_count,4);assert.equal(result.all.watch_ratio_gt_2_count,2);assert.equal(result.all.watch_ratio_gt_2_rate,.5);assert.equal(result.all.watch_ratio.median,2.5);assert.deepEqual(result.by_category[0].stronger_response_refs,['e2','e3']);assert.equal(result.by_month[0].month,'2020-01');assert.deepEqual(events,before);
  assert.throws(()=>behaviorStatistics('kuairec',[{payload:{watch_ratio:NaN}}]),/invalid_public_watch_ratio/);
 });
-test('review events count as the positive signal without copying hidden fields',()=>{
- const input={protocol:{top_k:20,require_full_ranking:false},hidden_target:'SECRET',observation:{behavior_events:[{id:'r1',payload:{review:{stars:5}}},{id:'r2',payload:{review:{}}}],environment:{candidate_pool:[]}}};
+test('statistics use only declared public events and do not invent ratings for missing reviews',()=>{
+ const input={protocol:{top_k:20,require_full_ranking:false},hidden_target:'SECRET',observation:{behavior_events:[{payload:{review:{stars:5}}},{payload:{review:{}}}],environment:{candidate_pool:[]}}};
  const result=taskInstructions({dataset:'agentrecbench',behavior_statistics:true},input);
- assert.equal(result.behavior_statistics.signals.long_view.set_count,2);assert.equal(result.recommendation.order_field,'ordered_candidate_indices');assert(!JSON.stringify(result).includes('SECRET'));
+ assert.deepEqual(result.behavior_statistics.rating_counts,{'5':1});assert.equal(result.behavior_statistics.missing_rating_count,1);assert(!JSON.stringify(result).includes('SECRET'));
 });
-test('KuaiRand and MIND fixed-candidate contracts use candidate_scores',async()=>{
- const {normalizeDecision}=await import('../../../demos/agentic-feed-site/lib/waterfall/waterfall-core.mjs');
- const kr=taskInstructions({dataset:'kuairand'},{protocol:{mode:'fixed_candidates',top_k:101,require_full_ranking:true},observation:{behavior_events:[],environment:{candidate_pool:Array.from({length:101},(_,i)=>({id:'kuairand:'+(i+1)}))}}});
- assert.equal(kr.recommendation.order_field,'candidate_scores');
- assert.match(kr.recommendation.ranking_strategy,/array of 101 compact/);
- assert.match(kr.recommendation.ranking_strategy,/likelihood of long_view=1/);
- assert.match(kr.recommendation.ranking_strategy,/1\.\.101 exactly once/);
- const mind=taskInstructions({dataset:'mind',behavior_statistics:true},{protocol:{mode:'fixed_candidates',top_k:2,require_full_ranking:true},observation:{behavior_events:[{id:'c1',type:'click',item:{title:'Hello',category:'sports'}}],environment:{candidate_pool:[{id:'N1'},{id:'N2'}]}}});
- assert.equal(mind.recommendation.order_field,'candidate_scores');
- assert.match(mind.recommendation.ranking_strategy,/array of 2 compact/);
- assert.match(mind.recommendation.ranking_strategy,/likelihood of click/);
- assert.equal(mind.behavior_statistics.signals.long_view.set_count,1);
- const ar=taskInstructions({dataset:'agentrecbench',domain:'amazon'},{protocol:{mode:'fixed_candidates',top_k:5,require_full_ranking:true},observation:{behavior_events:[{id:'r1',payload:{review:{stars:4}}}],environment:{candidate_pool:[{id:'a1'}]}}});
- assert.equal(ar.recommendation.order_field,'candidate_scores');
- assert.match(ar.recommendation.ranking_strategy,/array of 1 compact/);
- assert.match(ar.recommendation.ranking_strategy,/likelihood of review/);
- assert.equal(ar.behavior_statistics,undefined);
- const kuairec=taskInstructions({dataset:'kuairec'},{protocol:{mode:'fixed_candidates',top_k:3,require_full_ranking:true},observation:{behavior_events:[],environment:{candidate_pool:[{id:'1'},{id:'2'},{id:'3'}]}}});
- assert.equal(kuairec.recommendation.order_field,'candidate_scores');
- assert.match(kuairec.recommendation.ranking_strategy,/array of 3 compact/);
- assert.match(kuairec.recommendation.ranking_strategy,/likelihood of watch_ratio>2/);
- assert.match(kuairec.identity,/watch_ratio strictly greater than 2/);
- const norm=normalizeDecision({decision_id:'d',actions:[{action_id:'a',kind:'recommend',arguments:{delivery:'replace_pending',candidate_scores:[[1,20],[2,90]]},evidence_refs:[],depends_on:[]}]},[{id:'kuairand:1',candidate_index:1},{id:'kuairand:2',candidate_index:2}]);
- assert.deepEqual(norm.decision.actions[0].arguments.ordered_item_ids,['kuairand:2','kuairand:1']);
+test('unified >50 fixed-candidate threshold activates candidate_scores regardless of dataset',async()=>{
+ const {normalizeDecision,runEpisode}=await import('../../../demos/agentic-feed-site/lib/waterfall/waterfall-core.mjs');
+ const pool60=Array.from({length:60},(_,i)=>({id:'item:'+(i+1),title:'t'+i,content_hash:'abc'}));
+ const pool20=pool60.slice(0,20);
+ assert.equal(taskInstructions({dataset:'mind'},{protocol:{mode:'fixed_candidates',top_k:5,require_full_ranking:true},observation:{behavior_events:[],environment:{candidate_pool:pool60}}}).recommendation.order_field,'candidate_scores');
+ assert.equal(taskInstructions({dataset:'mind'},{protocol:{mode:'fixed_candidates',top_k:5,require_full_ranking:true},observation:{behavior_events:[],environment:{candidate_pool:pool20}}}).recommendation.order_field,'ordered_candidate_indices');
+ assert.equal(taskInstructions({dataset:'agentrecbench'},{protocol:{mode:'fixed_candidates',top_k:5,require_full_ranking:true},observation:{behavior_events:[],environment:{candidate_pool:pool20}}}).recommendation.order_field,'ordered_candidate_indices');
+ assert.equal(taskInstructions({dataset:'kuairec'},{protocol:{mode:'acquire',top_k:10,require_full_ranking:false},observation:{behavior_events:[],environment:{candidate_pool:pool60}}}).recommendation.order_field,'ordered_candidate_indices');
+ const norm=normalizeDecision({decision_id:'d',actions:[{action_id:'a',kind:'recommend',arguments:{delivery:'replace_pending',candidate_scores:[[1,20],[2,90]]},evidence_refs:[],depends_on:[]}]},[{id:'x:1',candidate_index:1},{id:'x:2',candidate_index:2}]);
+ assert.deepEqual(norm.decision.actions[0].arguments.ordered_item_ids,['x:2','x:1']);
+ // Verify core puts candidate_index first, drops content_hash, and folds >60KB history after update_state
+ const bigEvents=Array.from({length:120},(_,i)=>({id:'e'+i,type:'view',text:'x'.repeat(600)}));
+ const captured=[];
+ await runEpisode({protocol:{mode:'fixed_candidates',top_k:5,require_full_ranking:true,max_model_calls:2,max_output_tokens:8192},observation:{decision_id:'d1',user_id:'u1',dialogue:[],behavior_events:bigEvents,user_state:{version:0,records:[]},environment:{candidate_pool:pool60}}},{
+  experiment:'mind',
+  modelCall:async req=>{
+   captured.push(req);
+   if(captured.length===1)return {status:'success',content:JSON.stringify({decision_id:'d1',actions:[{action_id:'s1',kind:'update_state',arguments:{base_version:0,edits:[{op:'upsert',record:{id:'p1',kind:'preference',key:'k',value:'v',scope:'user',scope_id:'u1',status:'active',basis:'observed',evidence_refs:['e0']}}]},evidence_refs:['e0'],depends_on:[]}]})};
+   return {status:'success',content:JSON.stringify({decision_id:'d1',actions:[{action_id:'r1',kind:'recommend',arguments:{delivery:'replace_pending',candidate_scores:pool60.map((_,i)=>[i+1,100-i])},evidence_refs:['p1'],depends_on:[]}]})};
+  }
+ });
+ assert.equal(captured[0].temperature,0.3);
+ assert.equal(captured[0].max_tokens,8192);
+ const u0=JSON.parse(captured[0].messages[1].content),u1=JSON.parse(captured[1].messages[1].content);
+ assert.equal(Object.keys(u0.observation.environment.candidate_pool[0])[0],'candidate_index');
+ assert.equal(u0.observation.environment.candidate_pool[0].content_hash,undefined);
+ assert.equal(u0.context.output_requirements.recommendation_contract.order_field,'candidate_scores');
+ assert.equal(u0.observation.behavior_events.length,120);
+ assert.equal(u1.observation.behavior_events.recent_20_events.length,20);
 });

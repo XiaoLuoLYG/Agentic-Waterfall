@@ -428,12 +428,31 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
       partialAttempted=true;partialTask=perform(undefined,true).catch(error=>{const call=modelCalls.findLast(entry=>entry.context?.other_acquisitions_pending);if(call&&!call.error)call.error=error.message;});
     }
   }});
-  const useScores=taskInstructions?.recommendation?.order_field==='candidate_scores';
-  const messagesFor=(observation,context,extra='')=>[{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation,context:{...context,...(taskInstructions?{task_instructions:taskInstructions}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:observation.environment.candidate_pool.length,recommendation_contract:useScores?{order_field:'candidate_scores',count:observation.environment.candidate_pool.length,delivery:['replace_pending','append'],instruction:'Return candidate_scores as compact [candidate_index, score] integer pairs in sequential order [[1,s1],[2,s2],...,[N,sN]] (score 0-100, spread apart to avoid ties, no reason strings). Supply delivery explicitly. The runtime sorts by descending score.'}:{order_field:'ordered_candidate_indices',count:observation.environment.recommendation_constraints.require_full_ranking?observation.environment.candidate_pool.length:runtime.protocol.top_k,delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'},recommendation:`${observation.environment.recommendation_constraints.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'} ${useScores?'Score every allowed candidate_index 1..N once as [candidate_index, score] in candidate_scores.':'Use only allowed_candidate_indices for ordered_candidate_indices. '+(observation.environment.recommendation_constraints.require_full_ranking?'Include every listed candidate index exactly once.':'Follow top_k for the delivery count.')} Return complete action JSON.`}}})}];
+  const presentObservation=observation=>{
+    const view=clone(observation);
+    const events=view.behavior_events;
+    const hasState=Array.isArray(view.user_state?.records)&&view.user_state.records.length>0;
+    const hasLookup=(view.environment?.tool_results||[]).some(r=>r?.kind==='lookup_history'&&r?.status==='success');
+    const longHistory=Array.isArray(events)&&events.length>20&&JSON.stringify(events).length>60000;
+    if(longHistory&&hasState&&!hasLookup){
+      view.behavior_events={description:`Your user_state already summarizes the full ${events.length}-event history (use lookup_history if you need to recheck any earlier event). Below are the 20 most recent behavior events in chronological order.`,total_events:events.length,recent_20_events:events.slice(-20)};
+    }
+    if(Array.isArray(view.environment?.candidate_pool)){
+      view.environment.candidate_pool=view.environment.candidate_pool.map(({candidate_index,content_hash,...rest})=>({...(candidate_index!==undefined?{candidate_index}:{}),...rest}));
+    }
+    return {view,longHistory,hasState};
+  };
+  const messagesFor=(observation,context,extra='')=>{
+    const {view,longHistory,hasState}=presentObservation(observation);
+    const rc=observation.environment.recommendation_constraints;
+    const useScores=(rc.mode==='fixed_candidates'&&rc.require_full_ranking&&observation.environment.candidate_pool.length>50)||taskInstructions?.recommendation?.order_field==='candidate_scores';
+    const twoStep=useScores&&longHistory&&!hasState?' First call update_state ONLY (with status="active", without recommend in the same call) to synthesize the user’s primary and secondary preference themes from the full history; then in the next call score every candidate in candidate_scores.':'';
+    return [{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation:view,context:{...context,...(taskInstructions?{task_instructions:taskInstructions}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:observation.environment.candidate_pool.length,recommendation_contract:useScores?{order_field:'candidate_scores',count:observation.environment.candidate_pool.length,delivery:['replace_pending','append'],instruction:'Return candidate_scores as compact [candidate_index, score] integer pairs in sequential order [[1,s1],[2,s2],...,[N,sN]] (score 0-100: 80-100 strong match, 40-79 moderate, 0-39 weak; spread apart to avoid ties; no reason strings). Supply delivery explicitly. The runtime deterministically sorts by descending score.'}:{order_field:'ordered_candidate_indices',count:rc.require_full_ranking?observation.environment.candidate_pool.length:runtime.protocol.top_k,delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'},recommendation:`${rc.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'}${twoStep} ${useScores?'Score every allowed candidate_index 1..N once as [candidate_index, score] in candidate_scores.':'Use only allowed_candidate_indices for ordered_candidate_indices. '+(rc.require_full_ranking?'Include every listed candidate index exactly once.':'Follow top_k for the delivery count.')} Return complete action JSON.`}}})}];
+  };
   async function requestDecision(observation,context,extra){
     const feedback=formatFeedback,messages=messagesFor(observation,context,extra);
     const entry={input:observation,context,messages};modelCalls.push(entry);let receipt;
-    try{receipt=await modelCall({messages,temperature:0.3,response_format:{type:'json_object'}},{experiment});}
+    try{receipt=await modelCall({messages,temperature:0.3,max_tokens:runtime.protocol.max_output_tokens,response_format:{type:'json_object'}},{experiment});}
     catch(e){Object.assign(entry,e.receipt,{error:e.message});throw e;}
     Object.assign(entry,receipt);let decision;
     if(receipt.finish_reason==='length')entry.error='model_output_truncated';

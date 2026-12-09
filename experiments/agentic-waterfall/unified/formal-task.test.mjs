@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {serial,readInput,makeKuaiRecAcquirer,formatKuaiRandPrompt} from './formal_task.mjs';
+import {serial,readInput,makeKuaiRecAcquirer,formatKuaiRandHistory} from './formal_task.mjs';
 import {runEpisode} from '../../../demos/agentic-feed/waterfall-core.mjs';
 import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -11,35 +11,16 @@ test('resource gate serializes requests without losing a failure',async()=>{
   const results=await Promise.allSettled([call(1),call(2),call(3)]);
   assert.equal(max,1);assert.deepEqual(order,[1,2,3]);assert.equal(results[1].status,'rejected');assert.equal(results[2].value,3);
 });
-test('history packing keeps video long-view splits and puts news clicks in the positive list',()=>{
- const video={role:'user',content:JSON.stringify({observation:{behavior_events:[{id:'v0',payload:{long_view:0,play_time_ms:1000,duration_ms:2000,caption_excerpt:'short',content_metadata:'tag=food; author_id=7'}},{id:'v1',payload:{long_view:1,play_time_ms:3000,duration_ms:4000,caption_excerpt:'long'}}],environment:{candidate_pool:[{candidate_index:1,id:'kuairand:1',content_hash:'h'}]}}})};
- formatKuaiRandPrompt([video]);
- const videoBody=JSON.parse(video.content);
- assert.deepEqual(videoBody.observation.behavior_events.long_view_1_events.map(row=>row[0]),['v1']);
- assert.deepEqual(videoBody.observation.behavior_events.long_view_0_events.map(row=>row[0]),['v0']);
- assert.equal(videoBody.observation.environment.candidate_pool[0].content_hash,undefined);
- const news={role:'user',content:JSON.stringify({observation:{behavior_events:[{id:'mind:test:1:history:0',type:'click',item:{id:'N1',title:'City council',category:'news',subcategory:'politics',abstract:'A vote'}}],environment:{candidate_pool:[{candidate_index:1,id:'N9',title:'Markets'}]}}})};
- formatKuaiRandPrompt([news]);
- const newsBody=JSON.parse(news.content);
- assert.equal(newsBody.observation.behavior_events.long_view_1_events[0][4],'City council');
- assert.equal(newsBody.observation.behavior_events.long_view_1_events[0][5],'news/politics');
- assert.deepEqual(newsBody.observation.behavior_events.long_view_0_events,[]);
- const review={role:'user',content:JSON.stringify({observation:{behavior_events:[{id:'r1',type:'comment',occurred_at:'2020-01-02T03:04:00.000Z',payload:{review:{stars:5,text:'Loved the ending'},item:{title:'Bridge',category:'fiction',tags:['fiction','ya']}}}],environment:{candidate_pool:[{candidate_index:1,id:'B1',content_hash:'h',title:'Other'}]}}})};
- formatKuaiRandPrompt([review]);
- const reviewBody=JSON.parse(review.content);
- const row=reviewBody.observation.behavior_events.long_view_1_events[0];
- assert.equal(row[0],'r1');assert.equal(row[4],'Bridge');assert.equal(row[5],'fiction/ya');assert.equal(row[7],'stars5');assert.equal(row[8],'Loved the ending');
- assert.deepEqual(reviewBody.observation.behavior_events.long_view_0_events,[]);
- assert.match(reviewBody.observation.behavior_events.description,/visible reviews/);
- assert.equal(reviewBody.observation.environment.candidate_pool[0].content_hash,undefined);
- const kuai={role:'user',content:JSON.stringify({observation:{behavior_events:[{id:'e0',type:'play',occurred_at:'2020-07-01T00:00:00Z',payload:{watch_ratio:1.2,duration_ms:10000,item_text:'short view',item_category:'美食 / 教程'}},{id:'e1',type:'play',occurred_at:'2020-07-02T00:00:00Z',payload:{watch_ratio:3,duration_ms:8000,item_text:'long view',item_category:'音乐'}}],environment:{candidate_pool:[{candidate_index:1,id:'103',content_hash:'h',title:'dumpling'}]}}})};
- formatKuaiRandPrompt([kuai]);
- const kuaiBody=JSON.parse(kuai.content);
- const positive=kuaiBody.observation.behavior_events.long_view_1_events[0];
- assert.equal(positive[0],'e1');assert.equal(positive[2],24);assert.equal(positive[3],8);assert.equal(positive[4],'long view');assert.equal(positive[5],'音乐');
- assert.deepEqual(kuaiBody.observation.behavior_events.long_view_0_events.map(row=>row[0]),['e0']);
- assert.match(kuaiBody.observation.behavior_events.description,/watch_ratio>2/);
- assert.equal(kuaiBody.observation.environment.candidate_pool[0].content_hash,undefined);
+test('KuaiRand history packing keeps chronological order without splitting by outcome',()=>{
+ const msg={role:'user',content:JSON.stringify({observation:{behavior_events:[{id:'v0',occurred_at:'2022-05-01T00:00:00Z',payload:{long_view:0,play_time_ms:1000,duration_ms:2000,caption_excerpt:'short',content_metadata:'tag=food; author_id=7'}},{id:'v1',occurred_at:'2022-05-01T00:01:00Z',payload:{long_view:1,play_time_ms:3000,duration_ms:4000,caption_excerpt:'long'}}]}})};
+ formatKuaiRandHistory([msg]);
+ const body=JSON.parse(msg.content);
+ assert.deepEqual(body.observation.behavior_events.rows.map(r=>[r[0],r[2]]),[['v0',0],['v1',1]]);
+ const folded={role:'user',content:JSON.stringify({observation:{behavior_events:{description:'folded',total_events:512,recent_20_events:[{id:'v1',occurred_at:'2022-05-01T00:01:00Z',payload:{long_view:1,play_time_ms:3000,duration_ms:4000,caption_excerpt:'long'}}]}}})};
+ formatKuaiRandHistory([folded]);
+ const foldedBody=JSON.parse(folded.content);
+ assert.equal(foldedBody.observation.behavior_events.recent_20_events[0][0],'v1');
+ assert.equal(foldedBody.observation.behavior_events.recent_20_events[0][2],1);
 });
 test('large input streams are sliced by bytes including Unicode',()=>{
  const dir=mkdtempSync(join(tmpdir(),'wf-slice-'));

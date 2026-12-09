@@ -9,7 +9,6 @@ import {parseArgs} from 'node:util';
 const scripts=dirname(fileURLToPath(import.meta.url));
 const repo=resolve(scripts,'../../../..');
 const formalTask=resolve(scripts,'../../unified/formal_task.mjs');
-const source=resolve('/Users/zhangshining/Desktop/Agentic-Waterfall/source-data/agentrecbench');
 const ownConfig=resolve(repo,'experiments/agentic-waterfall/agentrecbench/data/waterfall_config.local.json');
 process.env.MODEL_CONFIG_FILE ??= existsSync(ownConfig)?ownConfig:resolve(repo,'experiments/agentic-waterfall/kuairand/data/waterfall_config.local.json');
 process.env.WATERFALL_MODEL_TIMEOUT_MS ??= '300000';
@@ -18,12 +17,15 @@ if(process.env.OPENAI_API_KEY)throw Error('unset OPENAI_API_KEY so every configu
 
 const {loadModelConfig}=await import('../../shared/model-client.mjs');
 const {values}=parseArgs({options:{
-  output:{type:'string',default:'/tmp/agentrecbench-kuairand-method'},
+  source:{type:'string',default:process.env.AGENTRECBENCH_SOURCE_DIR||''},
+  output:{type:'string',default:'/tmp/agentrecbench-formal'},
   concurrency:{type:'string'},
   limit:{type:'string'},
   thinking:{type:'string'},
   domain:{type:'string'},
 }});
+if(!values.source)throw Error('missing --source or AGENTRECBENCH_SOURCE_DIR');
+const source=resolve(values.source);
 if(values.thinking!==undefined&&!['enabled','disabled'].includes(values.thinking))throw Error('invalid_thinking_mode');
 const domains=values.domain?values.domain.split(','):['amazon','goodreads','yelp'];
 if(domains.some(domain=>!['amazon','goodreads','yelp'].includes(domain)))throw Error('invalid_domain');

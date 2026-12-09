@@ -18,13 +18,14 @@ if(process.env.OPENAI_API_KEY)throw Error('unset OPENAI_API_KEY so every configu
 
 const {loadModelConfig}=await import('../../shared/model-client.mjs');
 const {values}=parseArgs({options:{
-  tasks:{type:'string',default:'/Users/zhangshining/Desktop/Agentic-Waterfall/1106/mind-waterfall-small/tasks.jsonl'},
-  input:{type:'string',default:'/Users/zhangshining/Desktop/Agentic-Waterfall/1118/nrms/data/prepared/mind-small-dev-full.jsonl'},
-  output:{type:'string',default:'/tmp/mind-small-pr16'},
+  tasks:{type:'string',default:process.env.MIND_TASKS_JSONL||''},
+  input:{type:'string',default:process.env.MIND_INPUT_JSONL||''},
+  output:{type:'string',default:'/tmp/mind-small-formal'},
   concurrency:{type:'string'},
   limit:{type:'string'},
   thinking:{type:'string'},
 }});
+if(!values.tasks||!values.input)throw Error('missing --tasks/--input (or MIND_TASKS_JSONL/MIND_INPUT_JSONL)');
 if(values.thinking!==undefined&&!['enabled','disabled'].includes(values.thinking))throw Error('invalid_thinking_mode');
 const accounts=loadModelConfig().accounts;
 if(!Array.isArray(accounts)||accounts.length<2)throw Error('expected multiple accounts in the model config');

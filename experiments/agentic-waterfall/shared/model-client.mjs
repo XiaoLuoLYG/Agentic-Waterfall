@@ -26,7 +26,7 @@ function configPath() {
 
 function checkedEndpoint(base) {
   const endpoint = new URL(base);
-  if (endpoint.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]','113.46.219.251'].includes(endpoint.hostname)) throw new Error('unsafe_model_endpoint');
+  if (endpoint.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname)) throw new Error('unsafe_model_endpoint');
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) throw new Error('invalid_model_config');
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '');
   if (!endpoint.pathname.endsWith('/chat/completions')) endpoint.pathname += '/chat/completions';
