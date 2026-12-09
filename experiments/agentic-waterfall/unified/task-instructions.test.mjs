@@ -41,10 +41,11 @@ test('unified >50 fixed-candidate threshold activates candidate_scores regardles
  assert.equal(taskInstructions({dataset:'kuairec'},{protocol:{mode:'acquire',top_k:10,require_full_ranking:false},observation:{behavior_events:[],environment:{candidate_pool:pool60}}}).recommendation.order_field,'ordered_candidate_indices');
  const norm=normalizeDecision({decision_id:'d',actions:[{action_id:'a',kind:'recommend',arguments:{delivery:'replace_pending',candidate_scores:[[1,20],[2,90]]},evidence_refs:[],depends_on:[]}]},[{id:'x:1',candidate_index:1},{id:'x:2',candidate_index:2}]);
  assert.deepEqual(norm.decision.actions[0].arguments.ordered_item_ids,['x:2','x:1']);
- // Verify core puts candidate_index first, drops content_hash, and folds >60KB history after update_state
+ // Verify preloaded user_state on Call 0 does NOT fold >60KB history before update_state runs in this episode
  const bigEvents=Array.from({length:120},(_,i)=>({id:'e'+i,type:'view',text:'x'.repeat(600)}));
+ const preloaded={version:0,records:[{id:'meta0',kind:'fact',key:'public_user_metadata',value:'{}',scope:'user',scope_id:'u1',status:'active',basis:'observed',evidence_refs:['e0']}]};
  const captured=[];
- await runEpisode({protocol:{mode:'fixed_candidates',top_k:5,require_full_ranking:true,max_model_calls:2,max_output_tokens:8192},observation:{decision_id:'d1',user_id:'u1',dialogue:[],behavior_events:bigEvents,user_state:{version:0,records:[]},environment:{candidate_pool:pool60}}},{
+ await runEpisode({protocol:{mode:'fixed_candidates',top_k:5,require_full_ranking:true,max_model_calls:2,max_output_tokens:8192},observation:{decision_id:'d1',user_id:'u1',dialogue:[],behavior_events:bigEvents,user_state:preloaded,environment:{candidate_pool:pool60}}},{
   experiment:'mind',
   modelCall:async req=>{
    captured.push(req);
