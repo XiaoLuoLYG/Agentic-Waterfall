@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, renameSync, rmdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
@@ -18,20 +18,52 @@ export function modelTimeoutMs() {
   return value;
 }
 
-export function loadModelConfig() {
-  const file = JSON.parse(readFileSync(process.env.MODEL_CONFIG_FILE || process.env.XUANJI_CONFIG_FILE || CONFIG, 'utf8'));
-  const key = process.env.OPENAI_API_KEY || file.apiKey;
-  const model = process.env.OPENAI_MODEL || file.recommendationModelName || file.modelName;
-  const endpoint = new URL(process.env.OPENAI_BASE_URL || file.apiBase);
-  if (endpoint.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname)) throw new Error('unsafe_model_endpoint');
-  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !key || !model) throw new Error('invalid_model_config');
+function configPath() {
+  if (process.env.MODEL_CONFIG_FILE || process.env.XUANJI_CONFIG_FILE) return process.env.MODEL_CONFIG_FILE || process.env.XUANJI_CONFIG_FILE;
+  const local = resolve(ROOT, 'kuairand/data/waterfall_config.local.json');
+  return existsSync(local) ? local : CONFIG;
+}
+
+function checkedEndpoint(base) {
+  const endpoint = new URL(base);
+  if (endpoint.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]','113.46.219.251'].includes(endpoint.hostname)) throw new Error('unsafe_model_endpoint');
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) throw new Error('invalid_model_config');
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '');
   if (!endpoint.pathname.endsWith('/chat/completions')) endpoint.pathname += '/chat/completions';
-  return {key, model, endpoint: endpoint.href, parameters: file.recommendationModelName ? {enable_thinking:false,thinking:{type:'disabled'},extra_body:{thinking:{type:'disabled'}}} : {}};
+  return endpoint.href;
+}
+
+function accountFrom(raw, inherited={}) {
+  const key = raw.apiKey || raw.key;
+  const model = raw.recommendationModelName || raw.modelName || inherited.model;
+  const endpoint = checkedEndpoint(raw.apiBase || inherited.apiBase);
+  const providerParallelLimit = raw.providerParallelLimit ?? inherited.providerParallelLimit ?? 10;
+  if (typeof key !== 'string' || !key || !model || !Number.isSafeInteger(providerParallelLimit) || providerParallelLimit < 1 || providerParallelLimit > 64) throw new Error('invalid_model_config');
+  return {key, model, endpoint, providerParallelLimit, keyId: createHash('sha256').update(key).digest('hex'), parameters: (raw.recommendationModelName || inherited.recommendationModelName) ? {enable_thinking:false,thinking:{type:'disabled'},extra_body:{thinking:{type:'disabled'}}} : {}};
+}
+
+export function loadModelConfig() {
+  const file = JSON.parse(readFileSync(configPath(), 'utf8'));
+  if (Array.isArray(file.accounts) && !process.env.OPENAI_API_KEY) {
+    if (!file.accounts.length) throw new Error('invalid_model_config');
+    const inherited = {apiBase: process.env.OPENAI_BASE_URL || file.apiBase, model: process.env.OPENAI_MODEL || file.recommendationModelName || file.modelName, providerParallelLimit: file.providerParallelLimit, recommendationModelName: file.recommendationModelName};
+    let accounts = file.accounts.map(entry => accountFrom(entry, inherited));
+    if (new Set(accounts.map(account => account.keyId)).size !== accounts.length) throw new Error('invalid_model_config');
+    if (process.env.WATERFALL_ACCOUNT_INDEX !== undefined && process.env.WATERFALL_ACCOUNT_INDEX !== '') {
+      const index = Number(process.env.WATERFALL_ACCOUNT_INDEX);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= accounts.length) throw new Error('invalid_account_index');
+      accounts = [accounts[index]];
+    }
+    return {...accounts[0], accounts, parameters: accounts[0].parameters};
+  }
+  const key = process.env.OPENAI_API_KEY || file.apiKey;
+  const model = process.env.OPENAI_MODEL || file.recommendationModelName || file.modelName;
+  if (!key || !model) throw new Error('invalid_model_config');
+  return {key, model, endpoint: checkedEndpoint(process.env.OPENAI_BASE_URL || file.apiBase), parameters: file.recommendationModelName ? {enable_thinking:false,thinking:{type:'disabled'},extra_body:{thinking:{type:'disabled'}}} : {}};
 }
 
 async function withLedger(fn) {
-  const deadline = Date.now() + 10000;
+  const deadline = Date.now() + 30000;
   while (true) {
     try { mkdirSync(LOCK); break; }
     catch (e) { if(e.code !== 'EEXIST') throw e; if(Date.now() > deadline) throw new Error('ledger_locked_manual_inspection_required'); await delay(50); }
@@ -45,6 +77,48 @@ async function withLedger(fn) {
     writeFileSync(temporary, JSON.stringify(ledger,null,2)+'\n'); renameSync(temporary,LEDGER);
     return result;
   } finally { rmdirSync(LOCK); }
+}
+
+function chooseAccount(ledger, accounts) {
+  return accounts.map(account => {
+    const inflight = ledger.attempts.filter(attempt => attempt.status === 'in_progress' && attempt.key_id === account.keyId).length;
+    return {account, free: account.providerParallelLimit - inflight};
+  }).find(item => item.free > 0)?.account || null;
+}
+
+function releaseDeadAccountReservations(ledger) {
+  const completedAt = new Date().toISOString();
+  for (const attempt of ledger.attempts) {
+    if (attempt?.status !== 'in_progress' || !attempt.key_id) continue;
+    let alive = false;
+    try { process.kill(attempt.pid, 0); alive = true; }
+    catch (error) { alive = error?.code === 'EPERM'; }
+    if (alive) continue;
+    attempt.status = 'failed';
+    attempt.error = 'process_exited_before_completion';
+    attempt.completed_at = completedAt;
+  }
+}
+
+async function reserveAccount(experiment, request, accounts, latestStart) {
+  if (!/^[a-z0-9-]+$/.test(experiment)) throw new Error('invalid_experiment');
+  if (!Array.isArray(accounts) || !accounts.length) throw new Error('invalid_model_config');
+  const slotDeadline = Math.max(latestStart, Date.now() + 900000);
+  while (true) {
+    const reservation = await withLedger(ledger => {
+      if (Date.now() > slotDeadline) throw new Error('request_gate_call_deadline_exceeded');
+      releaseDeadAccountReservations(ledger);
+      const completed = ledger.attempts.filter(attempt => attempt?.status !== 'in_progress');
+      if (completed.length > 1000) ledger.attempts = [...completed.slice(-1000), ...ledger.attempts.filter(attempt => attempt?.status === 'in_progress')];
+      const account = chooseAccount(ledger, accounts);
+      if (!account) return null;
+      const attempt = {id: randomUUID(), experiment, model: account.model, request_sha256: digest(request), started_at: new Date().toISOString(), pid: process.pid, status: 'in_progress', key_id: account.keyId};
+      ledger.attempts.push(attempt);
+      return {attempt, account};
+    });
+    if (reservation) return reservation;
+    await delay(250);
+  }
 }
 
 async function reserve(experiment, request, model, latestStart) {
@@ -94,26 +168,27 @@ async function httpError(response,key) {
 async function callOnce(request, {experiment}={}, config, deadline) {
   if (!Array.isArray(request?.messages) || request.messages.some(m=>!['system','user','assistant'].includes(m.role)||typeof m.content!=='string')) throw new Error('invalid_messages');
   const timeoutMs=modelTimeoutMs();
-  const body={model:config.model,messages:request.messages,temperature:request.temperature??0.3,max_tokens:request.max_tokens??4096,...config.parameters,...(request.response_format?{response_format:request.response_format}:{}),...(request.stream===true?{stream:true,stream_options:{include_usage:true}}:{})};
-  if (!Number.isSafeInteger(body.max_tokens)||body.max_tokens<1) throw new Error('invalid_max_tokens');
-  const gate=createRequestGate(config);
+  if (request.max_tokens!==undefined && (!Number.isSafeInteger(request.max_tokens)||request.max_tokens<1)) throw new Error('invalid_max_tokens');
+  const body={model:config.model,messages:request.messages,temperature:request.temperature??0.3,...(request.max_tokens===undefined?{}:{max_tokens:request.max_tokens}),...config.parameters,...(request.response_format?{response_format:request.response_format}:{}),...(request.stream===true?{stream:true,stream_options:{include_usage:true}}:{})};
   const latestStart=deadline-timeoutMs-10000;
-  const attempt=await reserve(experiment,body,config.model,latestStart);
+  const reserved=Array.isArray(config.accounts)?await reserveAccount(experiment,body,config.accounts,latestStart):{attempt:await reserve(experiment,body,config.model,latestStart),account:config};
+  const {attempt,account}=reserved;
+  const gate=createRequestGate(account);
   const started=Date.now(); let receipt,http,gateWaitMs,httpStartedAt=null;
   try {
     gateWaitMs=Math.max(0,(await gate.admit({deadline:latestStart}))-started);
     httpStartedAt=new Date().toISOString();
-    const response=await fetch(config.endpoint,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${config.key}`},body:JSON.stringify(body),signal:AbortSignal.timeout(timeoutMs)});
-    if (!response.ok) { http=await httpError(response,config.key);if(response.status===429&&http.retryable)await gate.cooldown(http.retry_after_seconds??60);throw new Error(`model_http_${response.status}`); }
+    const response=await fetch(account.endpoint,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${account.key}`},body:JSON.stringify(body),signal:AbortSignal.timeout(timeoutMs)});
+    if (!response.ok) { http=await httpError(response,account.key);if(response.status===429&&http.retryable)await gate.cooldown(http.retry_after_seconds??60);throw new Error(`model_http_${response.status}`); }
     const result=await readModelResponse(response);
     const content=result.choices?.[0]?.message?.content;
     if (typeof content!=='string') throw new Error('model_missing_content');
-    receipt={attempt_id:attempt.id,status:'success',requested_model:config.model,provider_response_model:result.model||null,content,...(typeof result.choices?.[0]?.message?.reasoning_content==='string'?{reasoning_content:result.choices[0].message.reasoning_content}:{}),...(result.stream_metadata?{stream_metadata:result.stream_metadata}:{}),usage:result.usage||null,finish_reason:result.choices?.[0]?.finish_reason||null,request_settings:{temperature:body.temperature,max_tokens:body.max_tokens,...config.parameters,...(body.stream?{stream:true}:{})},rate_limit_headers:rateLimitHeaders(response),request_gate_wait_ms:gateWaitMs,http_request_started_at:httpStartedAt,duration_ms:Date.now()-started};
+    receipt={attempt_id:attempt.id,...(account.keyId?{key_id:account.keyId}:{}),status:'success',requested_model:config.model,provider_response_model:result.model||null,content,...(typeof result.choices?.[0]?.message?.reasoning_content==='string'?{reasoning_content:result.choices[0].message.reasoning_content}:{}),...(result.stream_metadata?{stream_metadata:result.stream_metadata}:{}),usage:result.usage||null,finish_reason:result.choices?.[0]?.finish_reason||null,request_settings:{temperature:body.temperature,max_tokens:body.max_tokens,...config.parameters,...(body.stream?{stream:true}:{})},rate_limit_headers:rateLimitHeaders(response),request_gate_wait_ms:gateWaitMs,http_request_started_at:httpStartedAt,duration_ms:Date.now()-started};
     return receipt;
   } catch(e) {
     const code=/^model_http_\d+$/.test(e.message)||e.message==='model_missing_content'||e.message?.startsWith('request_gate_')?e.message:e.name==='TimeoutError'?'model_timeout':'model_transport_error';
-    if(e.streamError)http=await httpError({status:200,json:async()=>({error:e.streamError})},config.key);
-    receipt={attempt_id:attempt.id,status:'failed',requested_model:config.model,error:code,...(http?{http_error:http}:{}),...(e.partialResponse?{partial_response:e.partialResponse,stream_diagnostic:e.streamDiagnostic}:{}),request_settings:{temperature:body.temperature,max_tokens:body.max_tokens,...config.parameters,...(body.stream?{stream:true}:{})},request_gate_wait_ms:gateWaitMs??Date.now()-started,http_request_started_at:httpStartedAt,duration_ms:Date.now()-started};
+    if(e.streamError)http=await httpError({status:200,json:async()=>({error:e.streamError})},account.key);
+    receipt={attempt_id:attempt.id,...(account.keyId?{key_id:account.keyId}:{}),status:'failed',requested_model:config.model,error:code,...(http?{http_error:http}:{}),...(e.partialResponse?{partial_response:e.partialResponse,stream_diagnostic:e.streamDiagnostic}:{}),request_settings:{temperature:body.temperature,max_tokens:body.max_tokens,...config.parameters,...(body.stream?{stream:true}:{})},request_gate_wait_ms:gateWaitMs??Date.now()-started,http_request_started_at:httpStartedAt,duration_ms:Date.now()-started};
     const error=new Error(code); error.receipt=receipt; throw error;
   } finally {
     await withLedger(ledger=>{

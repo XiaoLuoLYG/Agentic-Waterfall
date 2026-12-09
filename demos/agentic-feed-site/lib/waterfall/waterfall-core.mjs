@@ -433,7 +433,7 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
   async function requestDecision(observation,context,extra){
     const feedback=formatFeedback,messages=messagesFor(observation,context,extra);
     const entry={input:observation,context,messages};modelCalls.push(entry);let receipt;
-    try{receipt=await modelCall({messages,temperature:0.3,max_tokens:runtime.protocol.max_output_tokens,response_format:{type:'json_object'}},{experiment});}
+    try{receipt=await modelCall({messages,temperature:0.3,response_format:{type:'json_object'}},{experiment});}
     catch(e){Object.assign(entry,e.receipt,{error:e.message});throw e;}
     Object.assign(entry,receipt);let decision;
     if(receipt.finish_reason==='length')entry.error='model_output_truncated';

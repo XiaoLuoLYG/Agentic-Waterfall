@@ -80,3 +80,50 @@ export async function buildFormalAdapter(task, previous = null) {
   };
   return {input, acquire, toolCalls};
 }
+
+function clipText(value, limit) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+}
+function categoryList(item) {
+  const raw = item?.categories;
+  const values = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+  return values.map(value => String(value || '').trim()).filter(Boolean);
+}
+function compactBenchmarkItem(item = {}) {
+  const title = String(item.title || item.name || item.title_without_series || '').trim();
+  const tags = [...new Set([item.main_category, item.category, ...categoryList(item)].map(value => String(value || '').trim()).filter(Boolean))].slice(0, 6);
+  const description = Array.isArray(item.description) ? item.description.filter(value => typeof value === 'string').join(' ') : item.description;
+  const rating = item.average_rating ?? item.stars;
+  const place = [item.city, item.state].filter(Boolean).join(', ');
+  const text = [tags.join('/'), place, rating !== undefined && rating !== null && rating !== '' ? `rating ${rating}` : '', clipText(description, 400)].filter(Boolean).join(' | ');
+  return {title, category: tags[0] || '', tags, abstract: clipText(description, 400), text};
+}
+function reviewTime(review) {
+  if (Number.isFinite(Number(review?.timestamp))) return new Date(Number(review.timestamp)).toISOString();
+  const parsed = Date.parse(review?.date || review?.read_at || review?.date_added || '');
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : '';
+}
+
+// Same masked corpus as the benchmark tools, packed as a fixed candidate slate.
+// The episode does not keep those tools.
+export async function buildAgentRecKuaiRandInput(task) {
+  const built = await buildFormalAdapter(task);
+  const input = built.input;
+  const observation = input.observation;
+  observation.user_state = {version: 0, records: []};
+  observation.environment.sources = [];
+  observation.behavior_events = observation.behavior_events.map(event => {
+    const review = event.payload?.review || {};
+    const item = compactBenchmarkItem(event.payload?.item || {});
+    return {...event, occurred_at: reviewTime(review), item, payload: {review: {review_id: review.review_id, stars: review.stars, title: clipText(review.title, 160), text: clipText(review.text, 400)}, item}};
+  }).sort((a, b) => String(a.occurred_at).localeCompare(String(b.occurred_at)) || String(a.id).localeCompare(String(b.id)));
+  observation.environment.candidate_pool = observation.environment.candidate_pool.map(candidate => {
+    let raw = {};
+    try { raw = JSON.parse(candidate.text || '{}'); } catch { raw = {}; }
+    const item = compactBenchmarkItem({...raw, title: raw.title || candidate.title});
+    return {id: candidate.id, title: item.title || candidate.title || '', category: item.category, tags: item.tags, text: item.text};
+  });
+  input.protocol = {...input.protocol, mode: 'fixed_candidates', top_k: observation.environment.candidate_pool.length, require_full_ranking: true};
+  return {input, toolCalls: built.toolCalls};
+}
