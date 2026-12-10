@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {serial,readInput,makeKuaiRecAcquirer} from './formal_task.mjs';
+import {serial,readInput,makeKuaiRecAcquirer,formatKuaiRandHistory} from './formal_task.mjs';
 import {runEpisode} from '../../../demos/agentic-feed/waterfall-core.mjs';
 import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -10,6 +10,17 @@ test('resource gate serializes requests without losing a failure',async()=>{
   const call=serial(async n=>{running++;max=Math.max(max,running);await new Promise(r=>setTimeout(r,5));order.push(n);running--;if(n===2)throw Error('failed');return n;});
   const results=await Promise.allSettled([call(1),call(2),call(3)]);
   assert.equal(max,1);assert.deepEqual(order,[1,2,3]);assert.equal(results[1].status,'rejected');assert.equal(results[2].value,3);
+});
+test('KuaiRand history packing keeps chronological order without splitting by outcome',()=>{
+ const msg={role:'user',content:JSON.stringify({observation:{behavior_events:[{id:'v0',occurred_at:'2022-05-01T00:00:00Z',payload:{long_view:0,play_time_ms:1000,duration_ms:2000,caption_excerpt:'short',content_metadata:'tag=food; author_id=7'}},{id:'v1',occurred_at:'2022-05-01T00:01:00Z',payload:{long_view:1,play_time_ms:3000,duration_ms:4000,caption_excerpt:'long'}}]}})};
+ formatKuaiRandHistory([msg]);
+ const body=JSON.parse(msg.content);
+ assert.deepEqual(body.observation.behavior_events.rows.map(r=>[r[0],r[2]]),[['v0',0],['v1',1]]);
+ const folded={role:'user',content:JSON.stringify({observation:{behavior_events:{description:'folded',total_events:512,recent_20_events:[{id:'v1',occurred_at:'2022-05-01T00:01:00Z',payload:{long_view:1,play_time_ms:3000,duration_ms:4000,caption_excerpt:'long'}}]}}})};
+ formatKuaiRandHistory([folded]);
+ const foldedBody=JSON.parse(folded.content);
+ assert.equal(foldedBody.observation.behavior_events.recent_20_events[0][0],'v1');
+ assert.equal(foldedBody.observation.behavior_events.recent_20_events[0][2],1);
 });
 test('large input streams are sliced by bytes including Unicode',()=>{
  const dir=mkdtempSync(join(tmpdir(),'wf-slice-'));
