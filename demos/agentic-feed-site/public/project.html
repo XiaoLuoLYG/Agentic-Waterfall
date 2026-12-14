@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agentic Waterfall · 用户控制实验</title>
+  <meta name="description" content="在同一批内容上比较两种信息流。换一个偏好，看看哪些内容被保留、补进或移除。">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="project.css">
+  <script defer src="project.js"></script>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <a class="brand" href="project.html">
+        <svg viewBox="0 0 42 36" width="38" height="34" aria-hidden="true">
+          <path fill="currentColor" id="wave" d="M1 4Q10 -1 21 3T41 2V8Q32 13 21 9T1 10Z"/>
+          <use href="#wave" y="11"/><use href="#wave" y="22"/>
+        </svg>Agentic Waterfall
+      </a>
+      <nav>
+        <a data-word="paper" href="https://arxiv.org/abs/2611.34407" target="_blank" rel="noopener">论文 ↗</a>
+        <a data-word="data" href="https://github.com/XiaoLuoLYG/agentic-waterfall-dataset" target="_blank" rel="noopener">数据集 ↗</a>
+        <a href="https://github.com/XiaoLuoLYG/Agentic-Waterfall" target="_blank" rel="noopener">GitHub ↗</a>
+        <button id="lang" type="button" aria-label="English">EN</button>
+        <a class="demo" href="./" id="demo" data-word="demo">打开 Demo ↗</a>
+      </nav>
+    </header>
+    <main>
+      <section class="intro">
+        <div>
+          <h1 data-word="title">谁决定你接下来看到什么？</h1>
+          <p data-word="subtitle">试着改一句话，看看同一批内容如何重新排序，哪些观点回到了你的信息流。</p>
+        </div>
+        <svg class="streams" viewBox="0 0 520 156" aria-hidden="true">
+          <defs>
+            <linearGradient id="o"><stop stop-color="#ff7624" stop-opacity=".82"/><stop offset="1" stop-color="#ff7624" stop-opacity=".16"/></linearGradient>
+            <linearGradient id="t"><stop stop-color="#0bb2a0" stop-opacity=".7"/><stop offset="1" stop-color="#0bb2a0" stop-opacity=".14"/></linearGradient>
+            <linearGradient id="b"><stop stop-color="#287dff" stop-opacity=".68"/><stop offset="1" stop-color="#287dff" stop-opacity=".16"/></linearGradient>
+            <g id="doc" stroke="#9e9d99" stroke-width="1.25" fill="white"><rect x="3" y="25" width="49" height="30" rx="4"/><path d="M11 35h33m-33 9h22"/></g>
+          </defs>
+          <path fill="url(#o)" d="M46 30C104 35 133 24 171 38S268 104 314 81S390 5 448 16C378 16 364 75 318 91S211 60 169 44S111 64 46 50Z"/>
+          <path fill="url(#t)" d="M46 68C99 58 154 94 204 76S288 34 350 59S398 89 450 79C400 100 378 78 342 69S289 45 212 85S103 77 46 87Z"/>
+          <path fill="url(#b)" d="M46 109C116 105 137 130 188 117S261 59 327 84S389 126 444 132C376 127 363 101 321 91S251 90 200 126S95 119 46 130Z"/>
+          <g fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path stroke="#f96915" d="M310 88C395 91 409 11 509 11m-7-6 7 6-7 6"/>
+            <path stroke="#019c90" d="M424 85C446 84 455 68 509 68m-7-6 7 6-7 6"/>
+            <path stroke="#2274ee" d="M376 111C434 139 478 134 509 132m-7-6 7 6-7 6"/>
+          </g>
+          <g stroke="white" stroke-width="2">
+            <g fill="#f96915"><circle cx="158" cy="38" r="6"/><circle cx="318" cy="87" r="6"/><circle cx="448" cy="23" r="6"/></g>
+            <g fill="#019c90"><circle cx="133" cy="78" r="6"/><circle cx="424" cy="85" r="6"/></g>
+            <g fill="#2274ee"><circle cx="158" cy="126" r="6"/><circle cx="379" cy="112" r="6"/></g>
+          </g>
+          <use href="#doc"/><use href="#doc" y="39"/><use href="#doc" y="78"/>
+        </svg>
+      </section>
+      <noscript>请启用 JavaScript 体验排序对照。 Enable JavaScript for the example.</noscript>
+      <section class="bar">
+        <label class="picker"><select id="scene" aria-label="场景"></select></label>
+        <button id="about" type="button"><i></i><span data-word="synthetic">合成示例 · 规则排序</span></button>
+      </section>
+      <section class="experiment">
+        <aside>
+          <h2 id="directions" data-word="directions">给信息流一句话</h2>
+          <div id="options" role="radiogroup" aria-labelledby="directions"></div>
+          <button type="button" id="reset"><span aria-hidden="true">↺</span> <span data-word="reset">重置</span></button>
+        </aside>
+        <div class="ranking">
+          <div class="rank-head"><h2 data-word="before">原来的推荐</h2><button id="prior" type="button"></button></div>
+          <ol class="tiles" id="before"></ol>
+          <div class="rank-head"><h2 data-word="after">现在的推荐</h2><select id="policy" aria-label="排序方法"></select></div>
+          <ol class="tiles" id="after"></ol>
+          <div class="summary">
+            <div class="legend" id="legend"></div>
+            <div class="figures" aria-live="polite" aria-atomic="true" id="figures"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer><span data-word="hint">点击卡片看排序原因</span><button id="method" data-word="method">方法与边界 ↗</button>
+      <button id="export" data-word="export">下载本次样例 ↓</button><button id="all" data-word="all">重置全部 ↺</button>
+    </footer>
+  </div>
+  <dialog id="detail" aria-labelledby="detailTitle">
+    <form method="dialog"><button class="close" value="close" aria-label="关闭">×</button></form>
+    <h2 id="detailTitle"></h2><div id="body"></div>
+  </dialog>
+</body></html>

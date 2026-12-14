@@ -10,7 +10,9 @@
   <a class="skip-link" href="#main">跳到内容</a>
   <section id="auth" class="entry" hidden>
     <div class="entry-brand"><span class="brand-symbol">W</span><span>Waterfall</span></div>
-    <div class="entry-card"><div class="entry-intro"><h1>打开，发现，<br>继续向前。</h1><p>你喜欢的内容，会随着你一起变化。</p><p id="sampleModeEntry" hidden>本地样例模式使用内置内容和规则。</p></div>
+    <div class="entry-card"><div class="entry-intro"><h1>打开，发现，<br>继续向前。</h1><p>你喜欢的内容，会随着你一起变化。</p><p id="sampleModeEntry" hidden>本地样例模式使用内置内容和规则。</p>
+        <a class="experiment-link" href="./project.html">免登录体验控制实验 <span data-icon="arrow" aria-hidden="true"></span></a>
+      </div>
       <form id="identityForm"><h2>开始使用</h2><label for="username">用户名</label><input id="username" maxlength="32" placeholder="输入用户名" required autocomplete="username">
         <label for="identityType">账号类型</label><select id="identityType"><option value="human">用户</option><option value="agent">Agent</option></select>
         <p class="hint">用户名用来区分账号，不设密码。知道用户名的人可以访问该账号。</p><p id="identityError" class="error" role="alert" hidden></p><button class="primary" type="submit">继续 <span data-icon="arrow"></span></button>
@@ -30,11 +32,28 @@
       <div class="sidebar-bottom"><a id="exportData" class="export-link" href="#">导出数据</a><button id="switchAccount" class="account"><span id="avatar" class="avatar"></span><span><strong id="accountName"></strong><small>切换账号</small></span><span class="account-arrow" data-icon="northeast"></span></button></div></aside>
     <main id="main" tabindex="-1">
       <div id="notice" class="notice" role="status" aria-live="polite" hidden><span id="noticeText"></span><button id="closeNotice" aria-label="关闭"><span data-icon="close"></span></button></div>
-      <section id="feedView" class="view"><header class="view-header"><div><h1>发现</h1><p>让好奇心带你向前。</p></div><div class="feed-shortcuts"><button id="clearFeed" class="quiet" type="button">清空并刷新</button><button id="jumpUnread" class="quiet" type="button">跳到未读</button><button class="source-shortcut" data-view="sources">内容来源 <span data-icon="northeast"></span></button></div></header>
-        <p id="sampleModeNote" class="hint" hidden>本地样例模式 · 推荐使用内置内容和规则。完整评测需要研究后端。</p>
+      <section id="feedView" class="view"><header class="view-header"><div><h1>发现</h1><a class="experiment-link" href="./project.html">免登录体验控制实验 <span data-icon="arrow" aria-hidden="true"></span></a></div><div class="feed-shortcuts"><button id="clearFeed" class="quiet" type="button">清空并刷新</button><button id="jumpUnread" class="quiet" type="button">跳到未读</button><button class="source-shortcut" data-view="sources">内容来源 <span data-icon="northeast"></span></button></div></header>
         <section id="agentControls" class="agent-panel" hidden><div><h2>Agent 自动浏览</h2><p>根据画像模拟浏览和反馈，记录标记为模拟数据。</p></div><button id="agentToggle" class="primary">开始浏览</button><div id="agentLog" class="agent-log" aria-live="polite"></div></section>
-        <div id="humanFeed"><div id="feed" class="feed" aria-live="off"></div><div id="loadStatus" class="load-status" role="status" aria-live="polite" hidden></div><div id="feedEnd" class="feed-end"><button id="retryFeed" class="quiet" hidden>手动重试（将自动重试）</button></div></div>
-        <form id="commandForm" class="composer"><span class="composer-icon" data-icon="spark"></span><label for="command" class="sr-only">告诉 Waterfall 你想看什么</label><input id="command" maxlength="1000" placeholder="说说你想看什么，或者告诉我你改变了主意" autocomplete="off"><button class="send" type="submit" aria-label="发送"><span data-icon="send"></span></button></form>
+        <div id="humanFeed">
+          <div class="command-tools">
+            <div class="command-options" role="group" aria-labelledby="draftLabel" aria-describedby="draftHint">
+              <strong id="draftLabel">快捷草稿</strong>
+              <button type="button" data-draft="focus" aria-controls="command">聚焦</button>
+              <button type="button" data-draft="broaden" aria-controls="command">拓宽</button>
+              <button type="button" data-draft="restore" aria-controls="command">恢复</button>
+              <button type="button" id="undoDraft" class="quiet" hidden>撤销填入</button>
+            </div>
+            <p id="draftHint" class="hint" role="status"></p>
+            <p id="sampleModeNote" class="hint" hidden>本地样例按关键词和兴趣等规则排序，无法保证按指令切换。完整评测需要研究后端。</p>
+            <div id="commandResult" class="command-result" hidden>
+              <div role="status" aria-atomic="true"><p id="sentCommand"></p><strong id="feedChange"></strong></div>
+              <button type="button" id="jumpAdded" class="quiet" hidden>看新增</button>
+              <button type="button" class="quiet" data-view="trace">查看轨迹</button>
+            </div>
+          </div>
+          <div id="feed" class="feed" aria-live="off"></div><div id="loadStatus" class="load-status" role="status" aria-live="polite" hidden></div><div id="feedEnd" class="feed-end"><button id="retryFeed" class="quiet" hidden>手动重试（将自动重试）</button></div>
+        </div>
+        <form id="commandForm" class="composer"><span class="composer-icon" data-icon="spark"></span><label for="command" class="sr-only">告诉 Waterfall 你想看什么</label><input id="command" maxlength="1000" placeholder="写下你想看的内容" autocomplete="off" aria-describedby="draftHint"><button class="send" type="submit" aria-label="发送"><span data-icon="send"></span></button></form>
       </section>
       <section id="researchView" class="view research-view" hidden></section>
       <section id="dataView" class="view narrow" hidden></section>
