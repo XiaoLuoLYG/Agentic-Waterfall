@@ -22,6 +22,14 @@ Open `http://127.0.0.1:4196`. Make a local account, choose an interest, and brow
 
 To use your own model and content providers, see the [demo setup](demos/agentic-feed-site/README.md).
 
+### Try a change of direction
+
+With the local demo running, open [the interactive project page](http://127.0.0.1:4196/project.html) without an account. Pick a topic, change the starting preference and compare the same cards under three rules. Try asking a fixed mixture to focus. The cards stay diverse even though the instruction has no effect. The examples are fictional and independent of your account.
+
+In the regular demo, **Focus**, **Broaden** and **Restore** fill in a draft. Edit or undo the draft before sending it. Restore reuses an earlier request when available. It cannot rewind the account, viewing history or model state.
+
+For a separate research probe with annotated arguments, see [direction and recovery](experiments/agentic-waterfall/control/README.md).
+
 ## Run the core
 
 ```sh

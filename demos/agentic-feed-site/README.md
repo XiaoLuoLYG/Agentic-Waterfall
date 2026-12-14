@@ -4,6 +4,12 @@ Use Node.js 22.13 or newer. From this directory, run `npm run demo`. You can als
 
 With a sample catalog, you can create a local account, scroll the feed, give it a new instruction, and open the decision trace. The app stores sample data in `.sites-runtime/local-demo-sample`. Set `LOCAL_DEMO_DATA_DIR` to use a different directory. Set `LOCAL_DEMO_PORT` if port 4196 is in use.
 
+## Compare controls before signing in
+
+Open `/project.html` or use the link on the sign-in screen. Switch the topic and prior, choose a request, and compare the instruction-following rule with a fixed mix or a prior-only feed. Select a card for its rank change or save the example as JSON. This bilingual exercise uses only local, fictional content. It does not collect votes or call a model.
+
+The signed-in feed has editable command drafts and a summary of actual card additions and removals. Only pressing Send submits a command. The sample backend has limited keyword rules and does not guarantee that each natural-language request will change the ranking.
+
 ## Use a model
 
 Save a private JSON file outside the repo with these fields. Use your provider's chat completions URL and model name.

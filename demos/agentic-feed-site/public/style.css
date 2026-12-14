@@ -114,3 +114,40 @@ input:not(#command),textarea,select{border-color:var(--muted)}
 #collectionProfileForm textarea{min-height:96px;margin-bottom:var(--space-md)}
 #collectionProfileForm #hiddenProfileEditor{min-height:144px}
 #currentModelProfile{min-height:160px;max-height:380px;resize:vertical;font:12px/1.6 var(--font-outlier)}
+
+/* Keep the composer footprint unchanged so it does not cover tracked cards. */
+@media (prefers-color-scheme:light) {
+  .entry,#feedView { background:#fff }
+  .shell:has(#feedView:not([hidden])) { background:#fff }
+}
+.experiment-link{display:inline-flex;align-items:center;gap:6px;color:var(--accent);font-weight:600;min-height:36px}
+.experiment-link:hover{text-decoration:underline}
+.entry-intro .experiment-link{margin-top:16px;min-height:44px}
+#feedView .view-header{margin-bottom:18px;padding-bottom:14px;flex-wrap:wrap;gap:8px 20px}
+#feedView .experiment-link{font-size:13px}
+.command-tools{margin-bottom:20px}
+.command-options,.command-result{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.command-options strong{padding-right:6px}
+.command-options [data-draft]{min-height:40px;padding:6px 18px;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px}
+.command-options [data-draft]:hover,.command-options [data-draft].selected{border-color:var(--accent);color:var(--accent)}
+.command-options [data-draft].selected{background:var(--accent-soft)}
+.command-tools .hint{font-size:13px;margin:6px 0 0}
+.command-tools .quiet{color:var(--accent);font-weight:600;font-size:13px;min-height:40px}
+.command-tools .quiet:hover{text-decoration:underline}
+.command-result{margin-top:12px;padding:10px 12px;border-left:3px solid var(--accent);background:var(--color-paper-2)}
+.command-result>div{flex:1 1 270px;min-width:0;overflow-wrap:anywhere}
+.command-result p{font-size:13px;color:var(--muted);max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.command-result strong{font-weight:600}
+@media(max-width:550px){
+  #feedView .view-header{display:block;margin-bottom:14px;padding-bottom:10px}
+  #feedView .view-header>div:first-child{display:flex;align-items:center;justify-content:space-between}
+  #feedView .feed-shortcuts{margin-top:6px;gap:4px;justify-content:space-between}
+  #feedView .feed-shortcuts button{font-size:13px;padding:6px}
+  .command-options{gap:6px}
+  .command-options strong{font-size:13px;padding-right:2px}
+  .command-options [data-draft]{flex:1;min-height:44px;padding:6px 10px;white-space:nowrap}
+  .command-options .quiet{padding:4px}
+  .command-result{gap:2px 6px;padding:10px 12px 4px}
+  .command-result>div{flex-basis:100%}
+  .composer input{font-size:16px}
+}

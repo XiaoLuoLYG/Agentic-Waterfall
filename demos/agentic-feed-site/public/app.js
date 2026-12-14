@@ -6,6 +6,7 @@ import { plainSummary } from './content-text.js';
 import { chooseColumn } from './feed-layout.js';
 import { createResearchView, createResearchDataView } from './research-view.js';
 import { createBrowserSourceWorker } from './browser-source.js';
+import { commandDraft, feedChange } from './command-drafts.js';
 
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -52,7 +53,7 @@ async function loadDatasetStatus(retry=false){
 $('#datasetRefresh').addEventListener('click',()=>loadDatasetStatus());
 $('#datasetRetry').addEventListener('click',async e=>{const button=e.currentTarget;button.disabled=true;try{await loadDatasetStatus(true);}finally{button.disabled=false;}});
 function resetAccount() { notice('');modelProfileRequest++;$('#currentModelProfile').value='';profileDirty=false;advancedInterestsAtLoad=[];modelCallsRequest++;modelCallsSignature='';navigation++;feedScrollY=null;researchView.reset();researchDataView.reset();traceView.leave();generation++; queue?.stop(); queue=null; clearTimeout(adaptiveTimer); adaptivePending=false; agentRunning=false; agentIndex=0; outbound=null; observer?.disconnect(); endObserver?.disconnect(); observations.clear(); dwellEvidence.clear(); feedbackById.clear(); savedById.clear(); user=null;session=null;state=null;collection=null;collectionDirty=false;run=null;blindComparison=null;blindBatch=null;blindAuto=false;blindPreparing=false;blindOutbound=null;restoredFeed=[];clearedFeedIds=[];clearingFeed=false;profileInterestsAtLoad=[];working=false;view='feed';prefetchAllowed=true;retryCount=0;$('#loadStatus').hidden=true;$('#retryFeed').hidden=true; $('#feed').innerHTML=''; $('#agentLog').innerHTML=''; }
-function newQueue() { queue?.stop(); queue=new RefreshQueue(task=>generateFeed(task.command,task.reason,task.commandId), error=>notice(error.message,true)); }
+function newQueue() { queue?.stop(); queue=new RefreshQueue(task=>task.reason==='command'?runCommand(task):generateFeed(task.command,task.reason,task.commandId), error=>notice(error.message,true)); }
 async function enterAccount(data) {
   await flushExposures(); resetAccount(); user=data.user; const info=data.sessionInfo;
   session=info?.session||null;state=info?.state||null;collection=info?.collection_profile||null;run=info?.lastRun||null;restoredFeed=info?.feed_cards||[];clearedFeedIds=info?.cleared_feed_ids||[];config=info?.config||config;
@@ -98,7 +99,7 @@ $$('[data-view]').forEach(button=>button.addEventListener('click',()=>switchView
 function unreadTop(){const cards=$$('#feed .feed-item[data-seen="false"]');return cards.length?Math.max(0,Math.min(...cards.map(card=>card.getBoundingClientRect().top+window.scrollY))-20):Math.max(0,document.documentElement.scrollHeight-window.innerHeight);}
 $('#clearFeed').addEventListener('click',async()=>{
  if(clearingFeed||working||!user||user.type!=='human')return;const owner=user.id,sid=session.session_id;clearingFeed=true;$('#clearFeed').disabled=true;queue?.stop();clearTimeout(adaptiveTimer);adaptivePending=false;
- try{await commandWrites.catch(()=>{});await flushExposures();const removedIds=$$('#feed .feed-item').map(el=>el.dataset.content).slice(-300);await interaction('feed_reset',{removedIds});if(user?.id!==owner||session?.session_id!==sid)return;feedRevision++;clearedFeedIds=[...new Set([...clearedFeedIds,...removedIds])].slice(-300);restoredFeed=[];run=null;for(const el of observations.keys())observer?.unobserve(el);observations.clear();$('#feed').innerHTML='<div class="feed-column"></div><div class="feed-column"></div>';feedScrollY=0;window.scrollTo({top:0,behavior:'instant'});prefetchAllowed=true;retryCount=0;newQueue();if(config?.mode!=='sample')queue.fill();}catch(error){if(user?.id===owner){newQueue();notice(error.message,true);}}finally{clearingFeed=false;$('#clearFeed').disabled=working;}
+ try{await commandWrites.catch(()=>{});await flushExposures();const removedIds=$$('#feed .feed-item').map(el=>el.dataset.content).slice(-300);await interaction('feed_reset',{removedIds});if(user?.id!==owner||session?.session_id!==sid)return;feedRevision++;clearedFeedIds=[...new Set([...clearedFeedIds,...removedIds])].slice(-300);restoredFeed=[];run=null;resetCommandResult();for(const el of observations.keys())observer?.unobserve(el);observations.clear();$('#feed').innerHTML='<div class="feed-column"></div><div class="feed-column"></div>';feedScrollY=0;window.scrollTo({top:0,behavior:'instant'});prefetchAllowed=true;retryCount=0;newQueue();if(config?.mode!=='sample')queue.fill();}catch(error){if(user?.id===owner){newQueue();notice(error.message,true);}}finally{clearingFeed=false;$('#clearFeed').disabled=working;}
 });
 $('#jumpUnread').addEventListener('click',()=>{window.scrollTo({top:unreadTop(),behavior:'instant'});feedScrollY=window.scrollY;maybePrefetch();});
 for(const event of ['input','change'])$('#collectionProfileForm').addEventListener(event,()=>{collectionDirty=true;});
@@ -155,7 +156,11 @@ function sourceLink(item){const url=safeURL(item.url);return url?`href="${esc(ur
 function card(item,index,reference,seen=false){const link=sourceLink(item),image=safeURL(item.image_url,true),type=item.modality||'text', selected=feedbackById.get(item.id);return `<article class="feed-item ${image?'media-card':'text-card'}" data-session="${esc(session.session_id)}" data-reference="${esc(reference)}" data-content="${esc(item.id)}" data-position="${index+1}" data-seen="${seen}">${image?`<a class="media-link" ${link} aria-label="${esc(item.title)}"><img src="${esc(image)}" alt="" loading="lazy" referrerpolicy="no-referrer">${type==='video'?`<span class="play-mark">${icon('play')} 视频${item.duration?' · '+esc(item.duration):''}</span>`:''}</a>`:''}<div class="card-body"><div class="card-meta"><span class="card-source">${sourceIcon(item.source)}<span>${esc(sourceName(item.source))}</span></span></div><h2 class="card-title"><a ${link}>${esc(item.title)}</a></h2>${item.summary?`<p class="card-summary">${esc(plainSummary(item.summary,item.source))}</p>`:''}<div class="card-footer"><div class="card-actions"><button type="button" data-action="like" aria-label="喜欢" title="喜欢" aria-pressed="${selected==='like'}" class="${selected==='like'?'selected':''}">${icon('like')}</button><button type="button" data-action="dislike" aria-label="不感兴趣" title="不感兴趣" aria-pressed="${selected==='dislike'}" class="${selected==='dislike'?'selected':''}">${icon('dislike')}</button><button type="button" data-action="save" aria-label="收藏" title="收藏" aria-pressed="${Boolean(savedById.get(item.id))}" class="${savedById.get(item.id)?'selected':''}">${icon('save')}</button><button type="button" data-action="comment" aria-label="评论" title="评论">${icon('comment')}</button><a class="external-link" ${link} aria-label="打开原文" title="打开原文">${icon('external')}</a></div></div><form class="comment-form" hidden><textarea aria-label="评论内容" maxlength="1000" placeholder="说说你的想法" required></textarea><button type="submit">发送</button></form></div></article>`;}
 function appendItems(slate,reference,prioritize=false,positions=null,seenFlags=null){if(!$('#feed .feed-column'))$('#feed').innerHTML='<div class="feed-column"></div><div class="feed-column"></div>';const existing=new Set($$('#feed .feed-item').map(x=>x.dataset.content));const fresh=slate.map((item,index)=>({item,index:positions?.[index]??index,seen:seenFlags?.[index]})).filter(x=>!existing.has(x.item.id));const columns=$$('#feed .feed-column');for(const {item,index,seen} of fresh){let target;if(prioritize){target=columns[chooseColumn(columns,true)];const anchor=target.querySelector('.feed-item[data-seen="false"]');if(anchor)anchor.insertAdjacentHTML('beforebegin',card(item,index,reference,seen));else target.insertAdjacentHTML('beforeend',card(item,index,reference,seen));}else{target=columns[chooseColumn(columns)];target.insertAdjacentHTML('beforeend',card(item,index,reference,seen));}}
   for(const el of $$('#feed .feed-item'))if(!observations.has(el))observeCard(el);return fresh.length;}
-function renderFeed(){const agent=user?.type==='agent';$('#clearFeed').hidden=agent;$('#agentControls').hidden=!agent;$('#humanFeed').hidden=agent;$('#commandForm').hidden=agent;$('#agentToggle').textContent='开始浏览';$('#feed').innerHTML='<div class="feed-column"></div><div class="feed-column"></div>';if(!agent&&restoredFeed.length){for(const card of restoredFeed)appendItems([card.item],card.reference_id,false,[card.position-1],[card.seen]);}else if(!agent&&run?.slate?.length)appendItems(run.slate,run.id);}
+function renderFeed(){
+  $('#command').value='';
+  resetDraft();
+  resetCommandResult();
+  const agent=user?.type==='agent';$('#clearFeed').hidden=agent;$('#agentControls').hidden=!agent;$('#humanFeed').hidden=agent;$('#commandForm').hidden=agent;$('#agentToggle').textContent='开始浏览';$('#feed').innerHTML='<div class="feed-column"></div><div class="feed-column"></div>';if(!agent&&restoredFeed.length){for(const card of restoredFeed)appendItems([card.item],card.reference_id,false,[card.position-1],[card.seen]);}else if(!agent&&run?.slate?.length)appendItems(run.slate,run.id);}
 function untouchedCard(el){const rect=el.getBoundingClientRect();return el.dataset.seen!=='true' && !(rect.bottom>0 && rect.top<window.innerHeight);}
 function pendingCards(){return $$('#feed .feed-item').filter(untouchedCard).map(el=>({referenceId:el.dataset.reference,contentId:el.dataset.content,position:Number(el.dataset.position)})).slice(0,100);}
 function replacePending(slate,reference){const current=$$('#feed .feed-item');const seen=new Set(current.filter(el=>!untouchedCard(el)).map(el=>el.dataset.content));if(!slate.some(item=>!seen.has(item.id)))return 0;for(const el of current.filter(untouchedCard)){const o=observations.get(el);if(o)endExposure(el,o);observer?.unobserve(el);observations.delete(el);el.remove();}return appendItems(slate,reference,true);}
@@ -176,7 +181,96 @@ async function generateFeed(command='',reason='prefetch',commandId=null){
   finally{closed=true;if(timer)clearInterval(timer);if(token===generation&&revision===feedRevision){setWorking(false);if(reason!=='agent')setTimeout(maybePrefetch,100);}}
 }
 $('#retryFeed').addEventListener('click',()=>{queue?.cancelRetry();prefetchAllowed=true;$('#retryFeed').hidden=true;if(!$('#feed .feed-column'))$('#feed').innerHTML='<div class="feed-column"></div><div class="feed-column"></div>';queue?.fill();});
-$('#commandForm').addEventListener('submit',e=>{e.preventDefault();const value=$('#command').value.trim();if(!value||!queue)return;$('#command').value='';const owner=user.id,sid=session.session_id,eventTime=new Date().toISOString();commandWrites=commandWrites.catch(()=>{}).then(async()=>{const saved=await api('/api/interaction',{sessionId:sid,type:'command',text:value,eventTime});if(user?.id!==owner||session?.session_id!==sid)return;queue.cancelRetry();prefetchAllowed=true;feedRevision++;queue.command(value,saved.id);if(queue.running&&working)notice('已收到，正在调整接下来的内容。');}).catch(error=>{if(!$('#command').value)$('#command').value=value;notice(`指令未保存：${error.message}`,true);});});
+const commandInput = $('#command');
+let originalDraft = null, latestCommandId = null, addedCards = new Set();
+function resetDraft() {
+  originalDraft = null;
+  $('#undoDraft').hidden = true;
+  $('#draftHint').textContent = '点选后可编辑，发送后才会请求调整。恢复不会回滚画像。';
+  for (const button of $$('[data-draft]')) button.classList.remove('selected');
+}
+for (const button of $$('[data-draft]')) button.addEventListener('click', () => {
+  const draft = commandDraft(button.dataset.draft, {
+    sample: config.mode === 'sample', interests: settings().interests, snapshot: run?.input_snapshot
+  });
+  originalDraft ??= commandInput.value;
+  commandInput.value = draft.text;
+  $('#undoDraft').hidden = false;
+  $('#draftHint').textContent = '尚未发送。' + draft.hint;
+  for (const option of $$('[data-draft]')) option.classList.toggle('selected', option === button);
+  commandInput.focus({ preventScroll: true });
+  if (draft.topic) {
+    const start = draft.text.indexOf(draft.topic);
+    commandInput.setSelectionRange(start, start + draft.topic.length);
+  }
+});
+$('#undoDraft').addEventListener('click', () => {
+  commandInput.value = originalDraft;
+  resetDraft();
+  commandInput.focus({ preventScroll: true });
+});
+commandInput.addEventListener('input', () => {
+  if (originalDraft !== null) resetDraft();
+});
+
+function resetCommandResult() {
+  latestCommandId = null;
+  addedCards.clear();
+  $('#commandResult').hidden = true;
+  $('#jumpAdded').hidden = true;
+  $('#sentCommand').textContent = $('#feedChange').textContent = '';
+}
+const renderedCardIds = () => new Set($$('#feed .feed-item').map(el => el.dataset.content));
+async function runCommand({ command, reason, commandId }) {
+  const active = session, before = renderedCardIds();
+  resetCommandResult();
+  latestCommandId = commandId;
+  $('#commandResult').hidden = false;
+  $('#sentCommand').textContent = `已发送「${command}」`;
+  $('#feedChange').textContent = '正在等待推荐结果…';
+  try {
+    await generateFeed(command, reason, commandId);
+  } finally {
+    if (session === active && latestCommandId === commandId) {
+      if (commandId && run?.input_snapshot?.command_event_id === commandId) {
+        const change = feedChange(before, renderedCardIds(), run.slate);
+        addedCards = change.added;
+        $('#jumpAdded').hidden = !addedCards.size;
+        $('#feedChange').textContent = change.summary;
+        if (view === 'feed' && $('#commandResult').getBoundingClientRect().bottom < 0 && !run.response) notice(change.summary);
+      } else {
+        $('#feedChange').textContent = '已记录指令，未确认本轮结果。';
+      }
+    }
+  }
+}
+$('#jumpAdded').addEventListener('click', () => {
+  const first = $$('#feed .feed-item').find(el => addedCards.has(el.dataset.content));
+  if (!first) return notice('这批新增内容已不在信息流中，可查看浏览轨迹。');
+  first.scrollIntoView({ block: 'center' });
+  first.querySelector('.card-title a').focus({ preventScroll: true });
+});
+$('#commandForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const value = commandInput.value.trim();
+  if (!value || !queue || queue.stopped) return;
+  commandInput.value = '';
+  resetDraft();
+  const active = session, sid = session.session_id, eventTime = new Date().toISOString();
+  commandWrites = commandWrites.catch(() => {}).then(async () => {
+    if (session !== active) return;
+    const saved = await api('/api/interaction', { sessionId: sid, type: 'command', text: value, eventTime });
+    if (session !== active) return;
+    queue.cancelRetry();
+    prefetchAllowed = true;
+    feedRevision++;
+    queue.command(value, saved.id);
+  }).catch(error => {
+    if (session !== active) return;
+    if (!commandInput.value) commandInput.value = value;
+    notice(`指令未保存：${error.message}`, true);
+  });
+});
 async function feedback(el,value,text=''){const owner=user.id,o=observations.get(el);if(o)updateExposure(el,o);const exposure=interactionExposure(el);if(exposure)await exposure.promise;await api('/api/event',{...eventBase(el),type:'feedback',exposureId:exposure?.id||null,value,text,eventTime:new Date().toISOString()});if(user?.id!==owner)return false;feedRevision++;scheduleAdaptive();return true;}
 $('#feed').addEventListener('error',e=>{if(e.target instanceof HTMLImageElement){const link=e.target.closest('.media-link');if(link){link.hidden=true;link.closest('.feed-item').classList.add('text-card');}}},true);
 $('#feed').addEventListener('click',async e=>{const link=e.target.closest('.feed-item a[href]');if(link){const el=link.closest('.feed-item'),o=observations.get(el);if(o)updateExposure(el,o);const exposure=interactionExposure(el),base=eventBase(el),eventTime=new Date().toISOString();const opened=(exposure?.promise||Promise.resolve()).then(()=>api('/api/event',{...base,type:'open',exposureId:exposure?.id||null,eventTime}));outbound={...base,exposureId:exposure?.id||null,opened,left:false};opened.catch(error=>notice(error.message,true));return;}const button=e.target.closest('[data-action]');if(!button)return;const el=button.closest('.feed-item'),action=button.dataset.action;if(action==='comment'){const form=el.querySelector('.comment-form');form.hidden=!form.hidden;if(!form.hidden)form.querySelector('textarea[aria-label]').focus();return;}button.disabled=true;try{if(action==='save'){const next=!savedById.get(el.dataset.content);if(!await feedback(el,next?'save':'unsave'))return;savedById.set(el.dataset.content,next);button.classList.toggle('selected',next);button.setAttribute('aria-pressed',String(next));}else{if(!await feedback(el,action))return;feedbackById.set(el.dataset.content,action);el.querySelectorAll('[data-action=like],[data-action=dislike]').forEach(b=>{const selected=b===button;b.classList.toggle('selected',selected);b.setAttribute('aria-pressed',String(selected));});}}catch(error){notice(error.message,true);}finally{button.disabled=false;}});
