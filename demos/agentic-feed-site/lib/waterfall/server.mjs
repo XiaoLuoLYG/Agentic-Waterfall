@@ -1,4 +1,5 @@
 import {exportableAccountRows,mergeAccountDatasets} from './account-export.mjs';
+import {readFeed} from './reader.mjs';
 import { CloudAccounts, CloudStore } from './cloud-store.mjs';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -160,6 +161,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
       if (req.method !== 'GET') check(!req.headers.origin || req.headers.origin === `https://${host}` || req.headers.origin === `http://${host}`, '不接受跨站请求', 403);
       const url = new URL(req.url, `https://${host}`); const path = url.pathname;
       if (req.method === 'GET' && path === '/api/config') return send(res, 200, configInfo());
+      if (req.method === 'POST' && path === '/api/reader') return send(res,200,await readFeed(await body(req)));
       if(path==='/api/bilibili-relay/jobs'){
         const supplied=String(req.headers.authorization||'');check(typeof relayToken==='string'&&relayToken.length>=32&&timingSafeEqual(Buffer.from(hash(supplied),'hex'),Buffer.from(hash(`Bearer ${relayToken}`),'hex')),'中转认证失败',401);
         if(req.method==='GET')return send(res,200,{jobs:await pendingRelaySources(db)});

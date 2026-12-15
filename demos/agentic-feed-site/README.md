@@ -2,7 +2,7 @@
 
 Use Node.js 22.13 or newer. From this directory, run `npm run demo`. You can also run `node scripts/local-demo.mjs` without installing npm dependencies. Open `http://127.0.0.1:4196`.
 
-With a sample catalog, you can create a local account, scroll the feed, give it a new instruction, and open the decision trace. The app stores sample data in `.sites-runtime/local-demo-sample`. Set `LOCAL_DEMO_DATA_DIR` to use a different directory. Set `LOCAL_DEMO_PORT` if port 4196 is in use.
+Visitors can [browse public reading](READER.md) immediately. Open the profile menu or `/?workspace` to create a local account, scroll the personal feed, give it a new instruction and open its decision trace. The workspace stores sample data in `.sites-runtime/local-demo-sample`. Set `LOCAL_DEMO_DATA_DIR` to use a different directory. Set `LOCAL_DEMO_PORT` if port 4196 is in use.
 
 ## Use a model
 

@@ -1,3 +1,4 @@
+import { createReader, readDraft } from './reader.js';
 import { createTraceView } from './trace-view.js';
 import { ui, brands } from './icons.js';
 import { formatProfile, parseProfile } from './profile-format.js';
@@ -36,7 +37,13 @@ setInterval(serveBrowserSources,1200);
 function interaction(type,extra={}) { return api('/api/interaction',{sessionId:session.session_id,type,eventTime:new Date().toISOString(),...extra}); }
 function notice(message, error=false) { clearTimeout(noticeTimer); $('#noticeText').textContent=message; $('#notice').classList.toggle('error',error); $('#notice').hidden=!message; if(message&&!error) noticeTimer=setTimeout(()=>$('#notice').hidden=true,5000); }
 $('#closeNotice').addEventListener('click',()=>notice(''));
-function screen(id) { for(const name of ['auth','setup','app','boot']) $(`#${name}`).hidden=name!==id; refreshVisibility(); }
+let readerDraft=readDraft();
+function screen(id) {
+  if(id==='app'&&readerDraft){
+    if(user?.type==='human')$('#command').value=readerDraft;
+    readerDraft='';
+  }
+  for(const name of ['auth','setup','app','boot','reader']) $(`#${name}`).hidden=name!==id; refreshVisibility(); }
 function sourceName(id) { return config?.sources?.find(x=>x.id===id)?.name || ({local:'演示内容',wikipedia:'维基百科',hackernews:'Hacker News'})[id] || id; }
 function safeURL(raw, image=false) { try { const u=new URL(raw); return (image?u.protocol==='https:':['http:','https:'].includes(u.protocol))&&!u.username&&!u.password?u.href:''; } catch { return ''; } }
 function settings() { return { interests:[], sources:[], contentTypes:['text','video'], ...user?.settings }; }
@@ -240,5 +247,11 @@ $('#blindCards').addEventListener('click',e=>{const link=e.target.closest('[data
 function syncAgentToggle(){const source=$('#agentToggle'),button=$('#traceAgentToggle');button.textContent=source.textContent;button.disabled=source.disabled;}
 $('#traceAgentToggle').addEventListener('click',()=>$('#agentToggle').click());
 $('#agentToggle').addEventListener('click',async e=>{const button=e.currentTarget;if(agentRunning){agentRunning=false;button.disabled=true;button.textContent='正在暂停…';syncAgentToggle();return;}agentRunning=true;button.textContent='暂停';syncAgentToggle();const owner=user.id,sid=session.session_id;const log=text=>{const p=document.createElement('p');p.textContent=text;$('#agentLog').prepend(p);};try{while(agentRunning&&user?.id===owner&&session?.session_id===sid){if(!run||agentIndex>=run.slate.length){const prior=run?.id;await generateFeed('','agent');agentIndex=0;if(!run?.slate.length||run.id===prior)throw new Error('未取得新的内容，已暂停。');}if(!agentRunning)break;const position=agentIndex+1;const result=await api('/api/agent-step',{sessionId:sid,referenceId:run.id,position});if(user?.id!==owner||session?.session_id!==sid)break;agentIndex=position;const names={like:'点赞',dislike:'点踩',save:'收藏',open:'打开'};log(`${result.title}：${result.actions.map(a=>names[a]).join('、')||'略过'}${result.comment?'，评论：'+result.comment:''}`);if(result.command&&agentRunning){const prior=run.id;log(`提出要求：${result.command}`);const saved=await interaction('command',{text:result.command});await generateFeed(result.command,'agent',saved.id);if(run?.id===prior)throw new Error('调整推荐未完成，已暂停。');agentIndex=0;}await new Promise(resolve=>setTimeout(resolve,500));}}catch(error){notice(error.message,true);}finally{agentRunning=false;button.disabled=false;button.textContent='开始浏览';syncAgentToggle();}});
-async function boot(){fillIcons();screen('boot');$('#retryBoot').hidden=true;try{config=await api('/api/config');const sample=config.mode==='sample';for(const id of ['sampleModeEntry','sampleDisclosure','sampleModeNote'])$('#'+id).hidden=!sample;$('#modelDisclosure').hidden=sample;$('#modelDiagnostics').hidden=sample;$('#identityType option[value=agent]').disabled=sample;if(sample){$('#identityType').value='human';$('#clearFeed').textContent='清空信息流';$('#retryFeed').textContent='手动重试';}const data=await api('/api/me');if(data.user)await enterAccount(data);else screen('auth');}catch(error){$('#boot p').textContent=`暂时无法连接服务：${error.message}`;$('#retryBoot').hidden=false;}}
+const reader=createReader(document.getElementById('reader'),api);
+async function boot(){fillIcons();screen('boot');$('#retryBoot').hidden=true;try{config=await api('/api/config');const sample=config.mode==='sample';for(const id of ['sampleModeEntry','sampleDisclosure','sampleModeNote'])$('#'+id).hidden=!sample;$('#modelDisclosure').hidden=sample;$('#modelDiagnostics').hidden=sample;$('#identityType option[value=agent]').disabled=sample;if(sample){$('#identityType').value='human';$('#clearFeed').textContent='清空信息流';$('#retryFeed').textContent='手动重试';}const data=await api('/api/me');const route=new URLSearchParams(location.search);
+  if(route.has('read')||(!data.user&&!route.has('workspace'))){
+    screen('reader');document.querySelector('.skip-link').href='#wf-posts';
+    await reader.start(config.mode);
+  }else if(data.user)await enterAccount(data);
+  else screen('auth');}catch(error){$('#boot p').textContent=`暂时无法连接服务：${error.message}`;$('#retryBoot').hidden=false;}}
 $('#retryBoot').addEventListener('click',boot);boot();
