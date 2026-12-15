@@ -145,3 +145,12 @@ body:has(#wf-dialog[open]) {overflow:hidden}
 #reader .wf-name svg #wf-stripe {fill:currentColor;stroke:none}
 #reader .wf-story h2 {text-wrap:balance}
 @media(min-width:1061px){#reader .wf-picture {aspect-ratio:1.21}}
+@media(max-width:680px){
+  #feedView .view-header {display:block}
+  #feedView .view-header>div:first-child {display:flex;align-items:center;justify-content:space-between;gap:12px}
+  #feedView .view-header h1 {font-size:23px;white-space:nowrap}
+  #feedView .wf-discover-link {font-size:14px;white-space:nowrap}
+  #feedView .feed-shortcuts {justify-content:space-between;gap:4px;margin-top:12px}
+  #feedView .feed-shortcuts button {font-size:13px;padding:8px 4px;min-height:40px}
+  #main:has(#feedView:not([hidden])) #notice {top:auto;bottom:calc(152px + env(safe-area-inset-bottom))}
+}
