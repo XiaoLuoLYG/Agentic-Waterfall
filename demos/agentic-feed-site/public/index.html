@@ -2,22 +2,65 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="color-scheme" content="light dark"><meta name="description" content="根据兴趣浏览内容，记录反馈与研究轨迹。"><title>Waterfall · 个人信息流</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+  <meta name="color-scheme" content="light dark"><meta name="description" content="告诉 Waterfall 你想看什么，发现不同来源的文章、作品和工具。"><title>Waterfall · 个人信息流</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/reader.css"><script type="module" src="/app.js"></script>
 </head>
 <body>
   <noscript><p>请启用 JavaScript 后使用 Waterfall。</p></noscript>
   <a class="skip-link" href="#main">跳到内容</a>
+  <main id="reader" lang="zh-CN" hidden>
+    <header class="wf-mast">
+      <div class="wf-top wf-frame">
+        <a class="wf-name" href="/?read" aria-label="Waterfall 首页">
+          <svg aria-hidden="true" viewBox="0 0 42 36" fill="currentColor">
+            <path id="wf-stripe" d="M1 4Q10 -1 21 3T41 2V8Q32 13 21 9T1 10Z"/>
+            <use href="#wf-stripe" y="11"/><use href="#wf-stripe" y="22"/>
+          </svg>Waterfall
+        </a>
+        <form id="wf-form" role="search">
+          <span data-wf-icon="spark"></span>
+          <input type="search" aria-label="告诉 Waterfall 你想看什么" placeholder="告诉 Waterfall 你想看什么" maxlength="120" autocomplete="off" enterkeyhint="search">
+          <button type="submit" class="wf-go" data-wf-icon="up" aria-label="更新推荐"></button>
+        </form>
+        <nav class="wf-tools" aria-label="个人阅读">
+          <button data-wf-view="saved"><span data-wf-icon="save"></span>收藏</button>
+          <button data-wf-view="recent"><span data-wf-icon="time"></span>足迹</button>
+          <button id="wf-profile" aria-label="个人空间和设置" aria-haspopup="dialog" data-wf-icon="profile"></button>
+        </nav>
+      </div>
+    </header>
+    <div class="wf-frame">
+      <div class="wf-nav">
+        <nav id="wf-topics" aria-label="选择主题"></nav>
+        <button id="wf-next"><span data-wf-icon="shuffle"></span>换一批</button>
+      </div>
+      <section id="wf-context" hidden></section>
+      <div id="wf-status" class="wf-sr" role="status" aria-live="polite"></div>
+      <section id="wf-posts" aria-label="推荐阅读" tabindex="-1"></section>
+      <div id="wf-end"></div>
+      <footer class="wf-bottom"><a href="/?workspace">个人工作台</a>
+        <a href="https://arxiv.org/abs/2611.34407" target="_blank" rel="noopener">论文 ↗</a>
+        <a href="https://github.com/XiaoLuoLYG/Agentic-Waterfall" target="_blank" rel="noopener">GitHub ↗</a>
+        <button id="wf-info">关于 Waterfall</button>
+      </footer>
+    </div>
+    <dialog aria-labelledby="wf-dialog-title" id="wf-dialog">
+      <div class="wf-dialog-head"><h2 id="wf-dialog-title"></h2>
+      <button id="wf-close" aria-label="关闭" data-wf-icon="close"></button></div>
+      <div id="wf-content"></div>
+    </dialog>
+    <div id="wf-toast" role="status" hidden></div>
+  </main>
   <section id="auth" class="entry" hidden>
-    <div class="entry-brand"><span class="brand-symbol">W</span><span>Waterfall</span></div>
-    <div class="entry-card"><div class="entry-intro"><h1>打开，发现，<br>继续向前。</h1><p>你喜欢的内容，会随着你一起变化。</p><p id="sampleModeEntry" hidden>本地样例模式使用内置内容和规则。</p></div>
+    <div class="entry-brand"><svg class="wf-mark-small" viewBox="0 0 42 36" aria-hidden="true"><use href="#wf-stripe"/><use href="#wf-stripe" y="11"/><use href="#wf-stripe" y="22"/></svg><span>Waterfall</span><a class="wf-back" href="/?read">返回发现</a></div>
+    <div class="entry-card"><div class="entry-intro"><h1>个人工作台</h1><p>设置兴趣和内容来源，查看个人推荐与阅读轨迹。在这里也可以参加推荐研究。</p><p id="sampleModeEntry" hidden>本地样例模式使用内置内容和规则。</p></div>
       <form id="identityForm"><h2>开始使用</h2><label for="username">用户名</label><input id="username" maxlength="32" placeholder="输入用户名" required autocomplete="username">
         <label for="identityType">账号类型</label><select id="identityType"><option value="human">用户</option><option value="agent">Agent</option></select>
         <p class="hint">用户名用来区分账号，不设密码。知道用户名的人可以访问该账号。</p><p id="identityError" class="error" role="alert" hidden></p><button class="primary" type="submit">继续 <span data-icon="arrow"></span></button>
       </form></div>
   </section>
   <section id="setup" class="setup" hidden>
-    <header class="setup-header"><span class="brand-symbol">W</span><strong>Waterfall</strong><button id="setupLogout" class="quiet">切换账号</button></header>
+    <header class="setup-header"><svg class="wf-mark-small" viewBox="0 0 42 36" aria-hidden="true"><use href="#wf-stripe"/><use href="#wf-stripe" y="11"/><use href="#wf-stripe" y="22"/></svg><strong>Waterfall</strong><button id="setupLogout" class="quiet">切换账号</button></header>
     <main class="setup-content"><h1 id="setupTitle">从喜欢的开始</h1><p id="setupIntro">选一些兴趣，或者写下你的想法。也可以先跳过。</p>
       <form id="setupForm"><div id="humanSetup"><div class="setup-section"><h2>选几个你感兴趣的</h2><div id="setupInterests" class="interests"></div><div class="add-interest"><input id="customInterest" maxlength="40" placeholder="添加其他兴趣" aria-label="添加其他兴趣"><button id="addInterest" type="button">添加</button></div></div>
       <label for="initialProfile">我的介绍 <span>告诉推荐系统，可留空</span></label><textarea id="initialProfile" rows="4" maxlength="2000" placeholder="例如：喜欢旅行，常看中文视频。"></textarea></div>
@@ -26,15 +69,15 @@
       </form></main>
   </section>
   <div id="app" class="shell" hidden>
-    <aside class="sidebar"><div class="brand"><span class="brand-symbol">W</span><strong>Waterfall</strong></div><nav aria-label="主导航"><button class="nav-button active" data-view="feed"><span data-icon="feed"></span><span>发现</span></button><button class="nav-button" data-view="profile"><span data-icon="profile"></span><span>我的画像</span></button><button class="nav-button" data-view="rating"><span data-icon="like"></span><span>内容评分</span></button><button class="nav-button" data-view="blind"><span data-icon="blind"></span><span>盲选</span></button><button class="nav-button" data-view="data"><span data-icon="memory"></span><span>我的数据</span></button><button class="nav-button" data-view="trace"><span data-icon="trace"></span><span>浏览轨迹</span></button><button class="nav-button" data-view="sources"><span data-icon="sources"></span><span>内容来源</span></button></nav>
+    <aside class="sidebar"><div class="brand"><svg class="wf-mark-small" viewBox="0 0 42 36" aria-hidden="true"><use href="#wf-stripe"/><use href="#wf-stripe" y="11"/><use href="#wf-stripe" y="22"/></svg><strong>Waterfall</strong></div><nav aria-label="主导航"><button class="nav-button active" data-view="feed"><span data-icon="feed"></span><span>发现</span></button><button class="nav-button" data-view="profile"><span data-icon="profile"></span><span>我的画像</span></button><button class="nav-button" data-view="rating"><span data-icon="like"></span><span>内容评分</span></button><button class="nav-button" data-view="blind"><span data-icon="blind"></span><span>盲选</span></button><button class="nav-button" data-view="data"><span data-icon="memory"></span><span>我的数据</span></button><button class="nav-button" data-view="trace"><span data-icon="trace"></span><span>浏览轨迹</span></button><button class="nav-button" data-view="sources"><span data-icon="sources"></span><span>内容来源</span></button></nav>
       <div class="sidebar-bottom"><a id="exportData" class="export-link" href="#">导出数据</a><button id="switchAccount" class="account"><span id="avatar" class="avatar"></span><span><strong id="accountName"></strong><small>切换账号</small></span><span class="account-arrow" data-icon="northeast"></span></button></div></aside>
     <main id="main" tabindex="-1">
       <div id="notice" class="notice" role="status" aria-live="polite" hidden><span id="noticeText"></span><button id="closeNotice" aria-label="关闭"><span data-icon="close"></span></button></div>
-      <section id="feedView" class="view"><header class="view-header"><div><h1>发现</h1><p>让好奇心带你向前。</p></div><div class="feed-shortcuts"><button id="clearFeed" class="quiet" type="button">清空并刷新</button><button id="jumpUnread" class="quiet" type="button">跳到未读</button><button class="source-shortcut" data-view="sources">内容来源 <span data-icon="northeast"></span></button></div></header>
+      <section id="feedView" class="view"><header class="view-header"><div><h1>为你推荐</h1><a class="wf-discover-link" href="/?read">浏览公开内容 ↗</a></div><div class="feed-shortcuts"><button id="clearFeed" class="quiet" type="button">清空并刷新</button><button id="jumpUnread" class="quiet" type="button">跳到未读</button><button class="source-shortcut" data-view="sources">内容来源 <span data-icon="northeast"></span></button></div></header>
         <p id="sampleModeNote" class="hint" hidden>本地样例模式 · 推荐使用内置内容和规则。完整评测需要研究后端。</p>
         <section id="agentControls" class="agent-panel" hidden><div><h2>Agent 自动浏览</h2><p>根据画像模拟浏览和反馈，记录标记为模拟数据。</p></div><button id="agentToggle" class="primary">开始浏览</button><div id="agentLog" class="agent-log" aria-live="polite"></div></section>
         <div id="humanFeed"><div id="feed" class="feed" aria-live="off"></div><div id="loadStatus" class="load-status" role="status" aria-live="polite" hidden></div><div id="feedEnd" class="feed-end"><button id="retryFeed" class="quiet" hidden>手动重试（将自动重试）</button></div></div>
-        <form id="commandForm" class="composer"><span class="composer-icon" data-icon="spark"></span><label for="command" class="sr-only">告诉 Waterfall 你想看什么</label><input id="command" maxlength="1000" placeholder="说说你想看什么，或者告诉我你改变了主意" autocomplete="off"><button class="send" type="submit" aria-label="发送"><span data-icon="send"></span></button></form>
+        <form id="commandForm" class="composer"><span class="composer-icon" data-icon="spark"></span><label for="command" class="sr-only">告诉 Waterfall 你想看什么</label><input id="command" maxlength="1000" placeholder="告诉 Waterfall 你想看什么" autocomplete="off"><button class="send" type="submit" aria-label="发送"><span data-icon="send"></span></button></form>
       </section>
       <section id="researchView" class="view research-view" hidden></section>
       <section id="dataView" class="view narrow" hidden></section>
@@ -69,6 +112,6 @@
     </main>
   </div>
   <div id="tracePopover" class="trace-popover" role="dialog" aria-label="轨迹详情" hidden><div class="trace-popover-head"><strong id="tracePopoverTitle"></strong><button id="tracePopoverClose" type="button" aria-label="关闭详情"><span data-icon="close"></span></button></div><pre id="tracePopoverContent" tabindex="0"></pre></div>
-  <div id="boot" class="boot"><span class="brand-symbol">W</span><p>正在打开 Waterfall…</p><button id="retryBoot" class="secondary" hidden>重新连接</button></div>
+  <div id="boot" class="boot"><svg class="wf-mark-small" viewBox="0 0 42 36" aria-hidden="true"><use href="#wf-stripe"/><use href="#wf-stripe" y="11"/><use href="#wf-stripe" y="22"/></svg><p>正在打开 Waterfall…</p><button id="retryBoot" class="secondary" hidden>重新连接</button></div>
 </body>
 </html>

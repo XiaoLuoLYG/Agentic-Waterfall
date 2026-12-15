@@ -18,7 +18,7 @@ cd Agentic-Waterfall
 node demos/agentic-feed-site/scripts/local-demo.mjs
 ```
 
-Open `http://127.0.0.1:4196`. Make a local account, choose an interest, and browse the feed. Give the feed a new instruction and open the trace to see the next decision. The sample catalog runs without API keys. It uses scripted decisions so you can try the feed and the same action runtime locally.
+Open `http://127.0.0.1:4196` to read public stories, find a topic and save a few articles. Try “相机买好了，想学拍篮球”. Use the profile menu to enter the personal workspace, choose your interests and inspect the agent's decision trace. The local sample and the [public reader](demos/agentic-feed-site/READER.md) use the shared executor without paid models.
 
 To use your own model and content providers, see the [demo setup](demos/agentic-feed-site/README.md).
 
