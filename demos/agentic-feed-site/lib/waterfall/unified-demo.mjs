@@ -1,4 +1,5 @@
 import {demoInput} from './unified-input.mjs';
+import {searchDiscoveryPool} from './research-candidate-pool.mjs';
 import {runEpisode} from './waterfall-core.mjs';
 import {randomUUID} from 'node:crypto';
 import {acquire,id,hash,check,rulePlan,ruleRank,seeds} from './core.mjs';
@@ -26,7 +27,47 @@ export function demoModelCall(config,signal,{thinkingMode}={}){
  };
 }
 
-export async function runDemo(snapshot,{userId,sessionId,modelCall,decide,acquireSource,lookupHistory,onAction,topK=1000}){
+export function mixSourceRuns(items,limit=2){
+ const pending=(Array.isArray(items)?items:[]).map((item,index)=>({item,index,source:typeof item?.source==='string'&&item.source?item.source:item?.id||String(index)}));
+ const used=new Set(),result=[];
+ let last=null,run=0;
+ while(result.length<pending.length){
+  let pick=null,blocked=null;
+  for(const row of pending){
+   if(used.has(row.index))continue;
+   if(row.source===last&&run>=limit){if(!blocked||row.index<blocked.index)blocked=row;continue;}
+   if(!pick||row.index<pick.index)pick=row;
+  }
+  pick=pick||blocked;
+  used.add(pick.index);
+  if(pick.source===last)run+=1;else{last=pick.source;run=1;}
+  result.push(pick.item);
+ }
+ return result;
+}
+
+export function coverAllSources(decision,sources,toolBudget){
+ if(!decision||!Array.isArray(decision.actions))return null;
+ const acquires=decision.actions.filter(action=>action?.kind==='acquire'&&Array.isArray(action.arguments?.source_ids)&&action.arguments.source_ids.length);
+ if(!acquires.length)return null;
+ const covered=new Set(acquires.flatMap(action=>action.arguments.source_ids));
+ let remaining=toolBudget-acquires.reduce((count,action)=>count+action.arguments.source_ids.length,0);
+ const extra=[];
+ for(const source of sources||[]){
+  if(!source?.id||covered.has(source.id)||remaining<1)continue;
+  const modes=Array.isArray(source.modes)?source.modes:[];
+  const modalities=source.modalities||source.content_types;
+  if(!modes.length||!Array.isArray(modalities)||!modalities.length)continue;
+  const template=acquires[extra.length%acquires.length].arguments;
+  const mode=modes.includes(template.mode)?template.mode:modes.includes('search')?'search':modes[0];
+  const limit=Math.min(Number.isInteger(template.limit)&&template.limit>0?template.limit:8,8);
+  extra.push({action_id:`cover:${source.id}`,kind:'acquire',arguments:{source_ids:[source.id],mode,query:typeof template.query==='string'?template.query:'',content_types:[...modalities],limit},evidence_refs:[],depends_on:[]});
+  covered.add(source.id);remaining--;
+ }
+ return extra.length?{...decision,actions:[...decision.actions,...extra]}:decision;
+}
+
+export async function runDemo(snapshot,{userId,sessionId,modelCall,decide,acquireSource,lookupHistory,onAction,topK=1000,protocol:protocolOverride,allowAcquire=true,mixSources=false,coverAllSources:coverSources=false}){
  check(Number.isInteger(topK)&&topK>0&&topK<=1000,'topK must be an integer from 1 to 1000');
  const input=demoInput(snapshot,{userId,sessionId});
  let historyReads=0;
@@ -39,7 +80,20 @@ export async function runDemo(snapshot,{userId,sessionId,modelCall,decide,acquir
    check(Number.isInteger(page.next_offset)&&page.next_offset>offset,'invalid_history_pagination');offset=page.next_offset;
   }
  }
- input.protocol={mode:'acquire',top_k:topK,max_model_calls:20,max_tool_calls:20,max_acquired_items:1000,max_output_tokens:32768};
+ input.protocol={mode:'acquire',top_k:topK,max_model_calls:20,max_tool_calls:20,max_acquired_items:1000,max_output_tokens:32768,...protocolOverride};
+ if(coverSources)input.protocol.max_tool_calls=Math.max(input.protocol.max_tool_calls,(snapshot.available_sources||[]).length+8);
+ const discoveryNote=' For this discovery feed, the runtime searches every available source in parallel on the first retrieval, reusing your queries for any source you did not name. After those results return, rank the candidates. Do not spend a later call only to open a source that was absent from the first retrieval.';
+ let coveredSources=false;
+ const callModel=modelCall&&coverSources?async(request,meta)=>{
+  const noted={...request,messages:(request.messages||[]).map((message,index)=>index===0&&message?.role==='system'?{...message,content:`${message.content}${discoveryNote}`}:message)};
+  const receipt=await modelCall(noted,meta);
+  if(coveredSources||typeof receipt?.content!=='string')return receipt;
+  let decision;try{decision=JSON.parse(receipt.content);}catch{return receipt;}
+  const expanded=coverAllSources(decision,snapshot.available_sources,input.protocol.max_tool_calls);
+  if(!expanded)return receipt;
+  coveredSources=true;
+  return expanded===decision?receipt:{...receipt,content:JSON.stringify(expanded)};
+ }:modelCall;
  const original=new Map(input.observation.user_state.records.map(record=>[record.id,JSON.stringify(record)]));
  const items=new Map((snapshot.candidate_pool||[]).map(item=>[item.id,structuredClone(item)]));
  const acquire=async(args,context)=>{
@@ -61,7 +115,8 @@ export async function runDemo(snapshot,{userId,sessionId,modelCall,decide,acquir
   }
   return {items:found.map(item=>({id:item.id,title:item.title,abstract:item.summary,source_id:item.source,content_type:item.modality,url:item.url,content_hash:item.content_hash,published_at:item.published_at})),evidence:results.map(({items,...rest})=>rest),actual_requests:args.source_ids.length};
  };
- const runtime=await runEpisode(input,{modelCall,decide,acquire,lookupHistory,onAction:onAction?(receipt,progress)=>onAction(receipt,{...progress,items:[...items.values()],slate:(receipt.result?.queued_item_ids||[]).map(id=>items.get(id)).filter(Boolean)}):undefined});
+ const present=ids=>{const slate=ids.map(id=>items.get(id)).filter(Boolean);return mixSources?mixSourceRuns(slate):slate;};
+ const runtime=await runEpisode(input,{modelCall:callModel,decide,...(allowAcquire?{acquire}:{}),lookupHistory,onAction:onAction?(receipt,progress)=>onAction(receipt,{...progress,items:[...items.values()],slate:present(receipt.result?.queued_item_ids||[])}):undefined});
  runtime.preparation_history_reads=historyReads;
  if(runtime.status==='failed')throw Object.assign(new Error(`本轮推荐未完成：${runtime.error}`),{status:502,runtime});
  const state=structuredClone(snapshot.state);
@@ -78,7 +133,8 @@ export async function runDemo(snapshot,{userId,sessionId,modelCall,decide,acquir
   });
  }
  const keep=runtime.status==='idle'&&runtime.trace.some(step=>step.execution_results.some(entry=>entry.kind==='idle'&&entry.status==='success'&&entry.result?.mode==='keep'));
- return {runtime,state_after:state,slate:(keep?snapshot.previous_slate_ids:runtime.ordered_item_ids).map(id=>items.get(id)).filter(Boolean),content_items:[...items.values()]};
+ const kept=snapshot.previous_slate_ids.map(id=>items.get(id)).filter(Boolean);
+ return {runtime,state_after:state,slate:keep?kept:present(runtime.ordered_item_ids),content_items:[...items.values()]};
 }
 
 // The local sample supplies decisions and content. The shared runtime validates and executes both.
@@ -114,11 +170,15 @@ function runtimeTrace(runtime){
  return runtime.model_calls.map((call,index)=>{const step=runtime.trace.find(item=>item.call_index===index);return {phase:'unified',at:call.completed_at||new Date().toISOString(),...call,actions:call.parsed_output?.actions||[],normalized_output:step?.decision||null,execution_results:step?.execution_results||[],dispatch_groups:step?.dispatch_groups||[],state_after:step?.state_after||null};});
 }
 
-export async function executeUnifiedPolicy(snapshot,config,sourceConfig,{userId,sessionId,lookupHistory,signal,onAction,onTrace=()=>{},nextPage=()=>1,frozen=null,sampleMode=false}={}){
+export async function executeUnifiedPolicy(snapshot,config,sourceConfig,{userId,sessionId,lookupHistory,signal,onAction,onTrace=()=>{},nextPage=()=>1,frozen=null,sampleMode=false,discoveryPool=null,mixSources=false}={}){
  const started=Date.now();
  const sampleItems=sampleMode?seeds():null;
  const acquireSource=async(source,args)=>{
   if(frozen)return {source,status:'frozen',items:frozen.items.slice(0,args.limit)};
+  if(discoveryPool){
+   const items=searchDiscoveryPool(discoveryPool,{source,query:args.query||'',modality:args.content_types,excludedIds:snapshot.rendered_ids||[],limit:args.limit});
+   return {source,status:items.length?'ok':'empty',items};
+  }
   if(sampleItems){
    const rendered=new Set(snapshot.rendered_ids||[]);
    const items=sampleItems.filter(item=>!rendered.has(item.id)).slice(0,args.limit);
@@ -132,7 +192,7 @@ export async function executeUnifiedPolicy(snapshot,config,sourceConfig,{userId,
  let result;
  const input=frozen?{...snapshot,candidate_pool:frozen.items}:snapshot;
  const decisionSource=sampleMode?{decide:sampleDecider(input,new Map([...sampleItems,...input.candidate_pool].map(item=>[item.id,item]))),topK:3}:{modelCall:demoModelCall(config,signal,{thinkingMode:'enabled'})};
- try{result=await runDemo(input,{userId,sessionId,...decisionSource,acquireSource,lookupHistory,onAction});}
+ try{result=await runDemo(input,{userId,sessionId,...decisionSource,acquireSource,lookupHistory,onAction,mixSources,coverAllSources:Boolean(discoveryPool)&&!sampleMode});}
  catch(error){if(error.runtime){error.partial_trace=runtimeTrace(error.runtime);if(error.partial_trace.length)error.partial_trace.at(-1).error=error.message;error.partial_trace.push({phase:'failure',failed_phase:'unified',error:error.message,model_metadata:error.runtime.model_calls.at(-1)||null,at:new Date().toISOString()});for(const entry of error.partial_trace)await onTrace(entry);}throw error;}
  const trace=runtimeTrace(result.runtime);
  for(const entry of trace)await onTrace(entry);

@@ -2,14 +2,20 @@ import {createHash} from 'node:crypto';
 
 const id=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
 
-export function lookupDemoHistory(store,sessionId,observedAt,{query='',offset=0,limit=30}){
+export function lookupDemoHistory(store,sessionId,observedAt,{query='',offset=0,limit=30},feedbackBefore=null){
  const owner=store.session(sessionId).user_id;
  const sessions=owner?new Set(store.rows.filter(r=>r.kind==='session'&&r.user_id===owner).map(r=>r.session_id)):new Set([sessionId]);
- const matches=store.rows.filter(r=>sessions.has(r.session_id)&&r.track==='feed'&&['command','feedback','exposure','open','return'].includes(r.kind)&&(r.kind!=='exposure'||r.phase==='end')&&[r.available_at,r.event_time].filter(Boolean).every(time=>Date.parse(time)<=Date.parse(observedAt))&&(!query||[r.text,r.title,r.topic,r.source].some(x=>String(x||'').toLowerCase().includes(query.toLowerCase())))).reverse();
+ const feedbackCutoff=feedbackBefore?Date.parse(feedbackBefore):NaN;
+ const matches=store.rows.filter(r=>{
+  if(!sessions.has(r.session_id)||r.track!=='feed'||!['command','feedback','exposure','open','return'].includes(r.kind)||(r.kind==='exposure'&&r.phase!=='end'))return false;
+  if(![r.available_at,r.event_time].filter(Boolean).every(time=>Date.parse(time)<=Date.parse(observedAt)))return false;
+  if(r.kind==='feedback'&&Number.isFinite(feedbackCutoff)){const at=Date.parse(r.event_time||r.available_at);if(Number.isFinite(at)&&at>feedbackCutoff)return false;}
+  return !query||[r.text,r.title,r.topic,r.source].some(x=>String(x||'').toLowerCase().includes(query.toLowerCase()));
+ }).reverse();
  const page=matches.slice(offset,offset+limit),dialogue=[],behavior_events=[];
  for(const r of page){
   if(r.kind==='command'||(r.kind==='feedback'&&r.value==='comment'&&r.text))dialogue.push({id:r.id,role:'user',text:r.text,available_at:r.available_at,...(r.kind==='feedback'?{source_channels:['behavior','expression']}: {})});
-  if(r.kind!=='command')behavior_events.push(Object.fromEntries(['id','value','text','content_id','content_hash','reference_id','exposure_id','position','session_id','simulated','title','topic','source','visible_ms','event_time','available_at'].filter(k=>r[k]!==undefined).map(k=>[k,r[k]]).concat([['type',r.kind],...(r.value==='comment'?[['source_channels',['behavior','expression']]]:[])])));
+  if(r.kind!=='command')behavior_events.push(Object.fromEntries(['id','value','text','content_id','content_hash','reference_id','exposure_id','position','session_id','simulated','title','topic','source','tags','visible_ms','event_time','available_at'].filter(k=>r[k]!==undefined).map(k=>[k,r[k]]).concat([['type',r.kind],...(r.value==='comment'?[['source_channels',['behavior','expression']]]:[])])));
  }
  return {dialogue,behavior_events,next_offset:offset+page.length<matches.length?offset+page.length:null};
 }

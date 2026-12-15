@@ -5,6 +5,9 @@ import {fileURLToPath} from 'node:url';
 import {existsSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {acquireSource as sharedAcquire} from '../lib/waterfall/sources.mjs';
+import {createResearchRunner} from '../scripts/research-live-methods.mjs';
+import {selectResearchCandidates} from '../lib/waterfall/research-candidate-pool.mjs';
+import {researchPublicInput} from '../lib/waterfall/research-input.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 let workspace=here;
@@ -123,12 +126,54 @@ test('source observer errors swallowed by transport still invalidate execution b
  await assert.rejects(run({snapshot:snapshot(),session:{session_id:'s'},userId:'u',data_origin:'test_only'}),/research_archive_failed/);assert.equal(requests,1);assert.ok(!events.some(x=>x.event==='method_complete'&&x.result?.status==='submitted'));
 });
 
-test('i2Agent explicitly records its 20-candidate adapter cap and full acquired pool',async()=>{
+test('i2Agent accepts up to 200 candidates and records its full acquired pool',async()=>{
  const twentyFive=Array.from({length:25},(_,i)=>({...cards[0],id:`candidate-${i}`,content_hash:`candidate-${i}`}));
  const {run}=await setup({acquireSource:async()=>({status:'ok',items:twentyFive})});const input=snapshot();input.available_sources=[capabilities[0]];
  const result=await run({snapshot:input,session:{session_id:'s'},userId:'u',data_origin:'test_only'});const i2=result.methods.find(x=>x.method_id==='i2agent');
- assert.equal(i2.status,'submitted');assert.equal(i2.adapter_protocol.candidate_cap,20);assert.equal(i2.adapter_protocol.acquired_pool_count,25);assert.equal(i2.adapter_protocol.selected_candidate_count,20);assert.equal(i2.acquired_ids.length,25);
- const task=i2.trace.find(x=>x.operation==='i2agent').payload;assert.equal(task.candidates.length,20);assert.ok(!task.candidates.some(x=>x.id===task.contrast.id));assert.equal(result.environment.method_protocols.i2agent.candidate_cap,20);
+ assert.equal(i2.status,'submitted');assert.equal(i2.adapter_protocol.candidate_cap,200);assert.equal(i2.adapter_protocol.acquired_pool_count,25);assert.equal(i2.adapter_protocol.selected_candidate_count,24);assert.equal(i2.acquired_ids.length,25);
+ const task=i2.trace.find(x=>x.operation==='i2agent').payload;assert.equal(task.candidates.length,24);assert.ok(!task.candidates.some(x=>x.id===task.contrast.id));assert.equal(result.environment.method_protocols.i2agent.candidate_cap,200);
+});
+
+test('all five methods rank the same deterministic 200-card pool without live retrieval',async()=>{
+ const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map(),tagFrequency:new Map(),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ const calls=[];const python=[];
+ const modelCall=async request=>{
+  calls.push(request);const data=JSON.parse(request.messages.at(-1).content);
+  if(data.stage==='state')return receipt({user_state_md:'# User State',state_updates_md:'Update Packet 1',negative_signals_md:'None'});
+  if(data.stage==='plan')return receipt({plan_md:'## Display Plan\nUse supplied candidates only'});
+  if(data.stage==='curate')return receipt({sections:[{label:'Best',topic:'Shared',cards:data.input.candidates.slice(0,5).map(item=>({title:item.title,source:item.source,href:item.url,summary:item.summary}))}]});
+  if(data.stage==='generic-agent')return receipt({state:'shared state',ordered_indices:[1,2,3,4,5]});
+  const ids=data.observation.environment.candidate_pool.slice(0,5).map(item=>item.id);
+  return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:ids,delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]});
+ };
+ const pythonCall=async(operation,payload)=>{
+  python.push({operation,payload});
+  if(operation==='packets')return {packets:'## Update Packet 1'};
+  if(operation==='i2agent')return {ordered_item_ids:payload.candidates.map(item=>item.id),model_calls:5,source_sha256:'author-pin'};
+  if(operation==='fixed')return {ordered_item_ids:payload.catalog.map(item=>item.id),acquired_ids:payload.catalog.map(item=>item.id)};
+  throw Error('unexpected operation');
+ };
+ let sourceCalls=0;
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall,pythonCall,acquireSource:async()=>{sourceCalls++;throw Error('live source forbidden');},methodIds:['waterfall','clawrec','i2agent','generic-agent','fixed-retrieval']});
+ const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A'},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B'}];
+ const selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[], 'u')});
+ const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+ assert.equal(sourceCalls,0);assert.equal(result.environment.network_sources,false);assert.deepEqual(result.environment.candidate_ids,selection.candidate_ids);
+ assert.ok(result.methods.every(method=>method.status==='submitted'&&method.acquired_ids.length===200&&method.slate.length===5));
+ assert.ok(result.methods.every(method=>method.acquired_ids.every((id,index)=>id===result.environment.candidate_ids[index])));
+ assert.equal(python.find(call=>call.operation==='i2agent').payload.candidates.length,200);
+ assert.equal(python.find(call=>call.operation==='i2agent').payload.contrast,undefined);
+ assert.equal(python.find(call=>call.operation==='fixed').payload.catalog.length,200);
+ assert.ok(!JSON.stringify(calls).includes('PRIVATE_'));
+});
+
+test('a mismatched frozen preview stops before any method starts',async()=>{
+ let models=0;const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map(),tagFrequency:new Map(),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall:async()=>{models++;throw Error('method should not start');},pythonCall:async()=>{throw Error('method should not start');},acquireSource:async()=>{throw Error('live source forbidden');},methodIds:['waterfall','generic-agent']});
+ await assert.rejects(run({snapshot:snapshot(),history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:Array.from({length:200},(_,i)=>`missing:${i}`),candidate_set_sha256:'d'.repeat(64)}}),/frozen candidate preview/);
+ assert.equal(models,0);
 });
 
 test('downloadable method traces retain exact own prior state and actual streaming core receipts',async()=>{

@@ -133,3 +133,15 @@ test('sealed details JSON sidecar retains the actual score, 24 unknown answers a
  const store=new CloudStore(f.env.DB);await store.load(a.user);assert.deepEqual(record.answers[0],store.rows.find(row=>row.kind==='evaluation'&&row.study_id===study.id));assert.deepEqual(record.stops[0],store.rows.find(row=>row.kind==='research_stop'&&row.study_id===study.id));
  assert.equal((await b.raw(`/api/research/details?sessionId=${b.sid}&studyId=${encodeURIComponent(study.id)}&download=1`)).status,404);
 });
+
+test('prepare previews the shared candidate basis and start reuses that exact set',async()=>{
+ const f=fixture(),a=await account(f.env,'candidate-basis');
+ const ids=Array.from({length:200},(_,index)=>`content:${index}`),hash='ab'.repeat(32);
+ const basis={positives:[{title:'已点开的相机',action:'open',event_time:'2026-03-01T00:00:00Z',match:'content_hash',tags:['camera'],keywords:[],recalls:[{kind:'tag',key:'camera',count:10}]}],tag_recall_total:10,title_recall_total:0,random_fill_count:190,candidate_set_sha256:hash,sampler_version:'positive-tags-10-title-10-v1'};
+ let previews=0;f.env.RESEARCH_BACKEND.previewCandidates=async input=>{previews++;assert.equal(input.user_id,a.user);assert.equal(input.public_input.provided_profile.profile,'明确提供的摄影画像');return {candidate_ids:ids,candidate_set_sha256:hash,basis};};
+ const prepared=await a.api('/api/research/prepare',{sessionId:a.sid,mode:'blind'});assert.equal(prepared.status,201);assert.equal(f.starts,0);assert.equal(previews,1);
+ assert.deepEqual(prepared.body.preparation.candidate_basis,basis);assert.equal(prepared.body.preparation.candidate_ids,undefined);assert.equal(JSON.stringify(prepared.body).includes('content:0'),false);
+ assert.equal((await a.api('/api/research/prepare',{sessionId:a.sid,mode:'blind'})).status,200);assert.equal(previews,2);
+ const started=await a.api('/api/research/start',{sessionId:a.sid,mode:'blind',preparationId:prepared.body.preparation.id});assert.equal(started.status,202);assert.equal(f.starts,1);
+ assert.deepEqual(f.jobs.get(prepared.body.preparation.id).frozen_candidates,{candidate_ids:ids,candidate_set_sha256:hash});
+});

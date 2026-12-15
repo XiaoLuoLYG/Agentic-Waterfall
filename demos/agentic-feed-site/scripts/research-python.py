@@ -14,7 +14,7 @@ def main():
         sys.path.insert(0, str(root / 'i2agent'))
         from adapter import prepare_task, run_i2agent
         from live_smoke import convert_request
-        task, mapping = prepare_task(request['history'], request['candidates'], request['contrast'], request['instruction'])
+        task, mapping = prepare_task(request['history'], request['candidates'], request.get('contrast'), request['instruction'])
 
         def model(source):
             converted = convert_request(source, rank_max_tokens=4096)

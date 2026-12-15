@@ -18,6 +18,7 @@ import {buildDataset} from './dataset-format.mjs';
 import datasetFormatPin from '../../.openai/dataset-format.json' with {type:'json'};
 import {SOURCE_SHA256} from './waterfall-version.mjs';
 import {captureDataset,datasetStatus,retryDatasetArchives,readDatasetCaptures,datasetArtifactRefs} from './dataset-store.mjs';
+import {attachCovers} from './cover-image.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export function loadConfig(env = process.env) {
@@ -48,12 +49,15 @@ function publicBlind(row) {
   return { id:row.id, created_at:row.available_at, ...(row.batch_id ? { batch_id:row.batch_id, question:row.question, total:row.total } : {}), cards, same_content:!!cards.A && !!cards.B && (cards.A.id === cards.B.id || !!cards.A.url && cards.A.url === cards.B.url), unavailable:!cards.A || !cards.B };
 }
 
-export function createCloudHandler({ db, config = null, sourceConfig = {}, sampleMode = false, relayToken = null, researchBackend = null, researchArchive = null, researchStorage = 'd1+r2', datasetArchive = null, datasetStorage = 'cloud-d1+r2' }) {
+const DISCOVERY_SOURCE_NAMES = { applepodcasts:'Apple 播客', bilibili:'哔哩哔哩', cnnews:'中文资讯', datatourisme:'法国旅游', 'doaj-zh':'中文开放期刊', github:'GitHub', globalnews:'国际资讯', hackernews:'Hacker News', 'nasa-media':'NASA 影像', peertube:'PeerTube', plos:'PLOS 论文', reddit:'Reddit', stackexchange:'Stack Exchange', 'tainan-travel':'台南旅游', 'taiwan-events':'台湾活动', 'taoyuan-travel':'桃园旅游', tvmaze:'剧集资料', twitch:'Twitch', 'wikibooks-en':'英文维基教科书', wikipedia:'维基百科', 'wikipedia-zh':'中文维基', 'wikivoyage-zh':'中文维基导游', x:'X', youtube:'YouTube', zhihu:'知乎' };
+
+export function createCloudHandler({ db, config = null, sourceConfig = {}, sampleMode = false, relayToken = null, researchBackend = null, researchArchive = null, researchStorage = 'd1+r2', datasetArchive = null, datasetStorage = 'cloud-d1+r2', discoveryPool = null }) {
   const store = new CloudStore(db); const accounts = new CloudAccounts(db); const busy = new Set(); const blindRunning = new Set(); const progress = new Map();
   const authRates = new Map(); const retrievalPages = new Map(); let activeHashes = 0;
   sourceConfig = config ? sourceConfig ?? loadSourceConfig(config.sourceConfigPath) : null;
   const mode = sampleMode ? 'sample' : config ? 'llm' : 'rules';
   function catalog() {
+    if (discoveryPool) return discoveryPool.sources.map(source => ({ ...source, name: DISCOVERY_SOURCE_NAMES[source.id] || source.name || source.id, configured: true, allowed: true, status: 'ok' }));
     if (config) return sourceCatalog(sourceConfig);
     const sources = [['local', '本地演示']];
     if (!sampleMode) sources.push(['wikipedia', '维基百科'], ['hackernews', 'Hacker News']);
@@ -71,7 +75,8 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
   function latestSession(user) { return store.rows.findLast(row => row.kind === 'session' && row.user_id === user.id); }
   function blindBatch(sessionId) { const batch=store.rows.findLast(row=>row.kind==='blind_batch' && row.session_id===sessionId); if(!batch)return null; const trials=store.rows.filter(row=>row.kind==='comparison' && row.batch_id===batch.id); return { id:batch.id,total:batch.total,completed:trials.filter(trial=>store.rows.some(row=>row.kind==='evaluation' && row.comparison_id===trial.id)).length }; }
   function userBusy(user) { return store.rows.some(row => row.kind === 'session' && row.user_id === user.id && busy.has(row.session_id)); }
-  function authInfo(user) { const session = user && latestSession(user); return { user, sessionInfo: session ? stateInfo(session.session_id) : null }; }
+  async function withCovers(info){if(!info)return info;const [cards,slate]=await Promise.all([(info.feed_cards||[]).length?Promise.all(info.feed_cards.map(async card=>({...card,item:(await attachCovers([card.item]))[0]}))):[],info.lastRun?.slate?.length?attachCovers(info.lastRun.slate):[]]);return {...info,feed_cards:cards,...(info.lastRun?{lastRun:{...info.lastRun,slate}}:{})};}
+  async function authInfo(user) { const session = user && latestSession(user); return { user, sessionInfo: session ? await withCovers(stateInfo(session.session_id)) : null }; }
   function cookie(res, token) { res.setHeader('Set-Cookie', `waterfall_session=${token || ''}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${token ? 2592000 : 0}`); }
   async function recordProgress(sessionId, step, owner=null) { const item={ ...progress.get(sessionId), ...step, updated_at:new Date().toISOString() };progress.set(sessionId,item);const session=store.session(sessionId);if(owner)await db.prepare('INSERT INTO progress (session_id,user_id,payload) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM active_operations WHERE user_id=? AND owner=?) ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload').bind(sessionId,session.user_id,JSON.stringify(item),session.user_id,owner).run();else await db.prepare('INSERT INTO progress (session_id,user_id,payload) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload').bind(sessionId,session.user_id,JSON.stringify(item)).run(); }
   function stateInfo(sessionId) {
@@ -175,10 +180,10 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
       const eventInput=user&&req.method==='POST'&&path==='/api/event'?await body(req):null;
       const runInput=user&&req.method==='POST'&&path==='/api/run'?await body(req):null;
       if(user){if(eventInput)await store.loadEvent(user.id,eventInput);else if(path.startsWith('/api/dataset/')||path==='/api/export'&&['dataset','release'].includes(url.searchParams.get('format')))await store.loadDataset(user.id,url.searchParams.get('sessionId'),{full:path==='/api/export',retry:path==='/api/dataset/retry'});else await store.load(user.id,{compact:!path.startsWith('/api/research/')&&!['/api/export','/api/trace','/api/analysis','/api/model-calls','/api/compare'].includes(path)&&!runInput?.frozenSnapshotId});}
-      if (req.method === 'GET' && path === '/api/me') return send(res, 200, authInfo(user));
+      if (req.method === 'GET' && path === '/api/me') return send(res, 200, await authInfo(user));
       if (req.method === 'POST' && path === '/api/identity') {
         const result = await accounts.selectIdentity(await body(req));
-        await store.load(result.user.id,{compact:true});cookie(res, result.token); return send(res, 200, authInfo(result.user));
+        await store.load(result.user.id,{compact:true});cookie(res, result.token); return send(res, 200, await authInfo(result.user));
       }
       if (req.method === 'POST' && path === '/api/logout') { await accounts.logout(token); cookie(res, null); return send(res, 200, { user: null, sessionInfo: null }); }
       if (path.startsWith('/api/')) check(user, '请先登录', 401);
@@ -197,8 +202,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
       }
       const guarded=['/api/run','/api/compare','/api/blind/round','/api/blind/simulate','/api/blind/present','/api/evaluate','/api/agent-step','/api/research/start','/api/research/prepare','/api/research/stop','/api/research/answer','/api/research/simulate','/api/collection-profile','/api/state','/api/settings','/api/session'];
       if(req.method==='POST' && guarded.includes(path)) {
-        const priority=path==='/api/run'&&['command','feedback'].includes(runInput?.trigger);if(priority)ownSession(runInput.sessionId,user);
-        const lock=await db.prepare("INSERT INTO active_operations (user_id,owner,kind,expires_at) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET owner=excluded.owner,kind=excluded.kind,expires_at=excluded.expires_at WHERE active_operations.expires_at<? OR (active_operations.kind='/api/run' AND excluded.kind='/api/run' AND ?=1) RETURNING owner").bind(user.id,id(),path,Date.now()+300000,Date.now(),priority?1:0).first();
+        const lock=await db.prepare("INSERT INTO active_operations (user_id,owner,kind,expires_at) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET owner=excluded.owner,kind=excluded.kind,expires_at=excluded.expires_at WHERE active_operations.expires_at<? RETURNING owner").bind(user.id,id(),path,Date.now()+300000,Date.now()).first();
         check(lock,'已有操作正在进行，请稍后再试',409);lockUser=user.id;lockOwner=lock.owner;
         if(['/api/blind/present','/api/evaluate','/api/blind/simulate'].includes(path))await store.load(user.id,{compact:true});
         if(path.startsWith('/api/research/'))await store.load(user.id);
@@ -274,7 +278,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         const row = await store.record(input.type, input.sessionId, { track: input.type==='feed_reset'?'interface':'feed', event_time: input.eventTime, ...(text ? { text } : {}), ...(input.type === 'scroll' ? { scroll_y: input.scrollY } : {}), ...(['response','feed_update'].includes(input.type) ? { reference_id: input.referenceId } : {}), ...(input.type === 'feed_update' ? { delivery:input.delivery, added_ids:input.addedIds, removed_ids:input.removedIds, visible_ids:input.visibleIds, pending_ids:input.pendingIds, visible_cards:input.visibleCards, pending_cards:input.pendingCards } : {}), ...(input.type==='feed_reset'?{removed_ids:input.removedIds||[]}:{}), ...(user.type === 'agent' ? { simulated: true } : {}) });
         return send(res, 201, { id: row.id });
       }
-      if (req.method === 'GET' && path === '/api/session') { const sessionId = url.searchParams.get('id'); ownSession(sessionId, user); return send(res, 200, stateInfo(sessionId)); }
+      if (req.method === 'GET' && path === '/api/session') { const sessionId = url.searchParams.get('id'); ownSession(sessionId, user); return send(res, 200, await withCovers(stateInfo(sessionId))); }
       if (req.method === 'GET' && path === '/api/progress') {
         const sessionId = url.searchParams.get('sessionId'); const session = ownSession(sessionId, user);
         const saved=await db.prepare('SELECT payload FROM progress WHERE session_id=? AND user_id=?').bind(sessionId,user.id).first();return send(res, 200, saved ? JSON.parse(saved.payload) : { phase:'idle', label:'等待你的下一步', updated_at:session.available_at });
@@ -302,7 +306,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
           const comment = short(decision.comment || '', '模拟评论', 1000), command = short(decision.command || '', '模拟指令', 1000);
           check(persona.subset!=='behavior_ambiguity'||!comment&&!command,'行为歧义场景不能产生文字需求或指令',502);
           const eventTime = new Date().toISOString(), exposureId = id();
-          const common = { track: 'feed', reference_id: run.id, content_id: item.id, content_hash: item.content_hash, title: item.title, source: item.source, topic: item.topic, position: input.position, event_time: eventTime, exposure_id: exposureId, simulated: true };
+          const common = { track: 'feed', reference_id: run.id, content_id: item.id, content_hash: item.content_hash, title: item.title, source: item.source, topic: item.topic, ...(Array.isArray(item.tags)&&item.tags.length?{tags:item.tags}:{}), position: input.position, event_time: eventTime, exposure_id: exposureId, simulated: true };
           await store.record('agent_decision', input.sessionId, { ...common, attempt_id:attempt.id, model: config.model, provider_response_model:result.model || null, request_settings:config.requestParameters || {}, usage:result.usage || null, finish_reason:result.choices?.[0]?.finish_reason || null, started_at:startedAt, completed_at:new Date().toISOString(), messages, raw_output: raw, decision });
           await store.record('exposure', input.sessionId, { ...common, phase: 'start', visible_ms: 0, visibility_rule: 'simulated_agent' });
           for (const action of new Set(decision.actions)) await store.record(action === 'open' ? 'open' : 'feedback', input.sessionId, { ...common, ...(action === 'open' ? {} : { value: action, text: '' }) });
@@ -337,7 +341,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         const previous = latestSession(user);
         const currentUser = previous ? user : await accounts.updateSettings(user.id, { interests: input.interests });
         const session = await startSession(store, { ...input, recordKind:sampleMode?'synthetic':input.recordKind, interests: currentUser.settings.interests }, currentUser, previous ? store.state(previous.session_id) : null, previous?.session_id || null, {sampleMode});
-        return send(res, 201, stateInfo(session.session_id));
+        return send(res, 201, await withCovers(stateInfo(session.session_id)));
       }
       if(req.method==='POST'&&path==='/api/collection-profile') {
         const input=await body(req);exact(input,['sessionId','version','expectedProfileId','public_profile','hidden_profile','subset','interests','expectedInterests']);ownSession(input.sessionId,user);
@@ -448,7 +452,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
       }
       if (req.method === 'POST' && ['/api/run', '/api/compare'].includes(path)) {
         check(!sampleMode||path==='/api/run','样例模式仅支持浏览演示',503);
-        const input = runInput || await body(req); exact(input, ['sessionId', 'command', 'commandId', 'trigger', 'frozenSnapshotId', 'pending', 'renderedIds']);
+        const input = runInput || await body(req); exact(input, ['sessionId', 'command', 'commandId', 'trigger', 'frozenSnapshotId', 'pending', 'renderedIds', 'feedbackBefore']);
         ownSession(input.sessionId, user); check(!busy.has(input.sessionId), '已有一轮正在运行', 409);
         check(collectionProfile(store,input.sessionId).subset!=='behavior_ambiguity'||!input.command?.trim(),'行为歧义场景不能使用用户指令');
         const requestSources=sourceConfig?{...sourceConfig,browserAcquire:action=>requestBrowserSource(db,user.id,input.sessionId,action,config?.signal),onCapture:capture=>captureDataset(store,datasetArchive,input.sessionId,{...capture,input_snapshot_id:snapshot.id})}:null;
@@ -466,9 +470,12 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         check(Array.isArray(renderedIds) && renderedIds.length <= 300 && renderedIds.every(value => typeof value === 'string' && value.length > 0 && value.length <= 100) && new Set(renderedIds).size === renderedIds.length, '已展示内容列表无效');
         if (input.commandId !== undefined) check(path === '/api/run' && store.rows.some(r => r.id === input.commandId && r.session_id === input.sessionId && r.kind === 'command' && r.text === input.command), '指令引用无效');
         if (input.trigger !== undefined) check(['command', 'feedback', 'prefetch', 'agent'].includes(input.trigger), '触发原因无效');
-        const snapshot = inputSnapshot(store, input.sessionId, input.command, user.settings, availableSources(user), pending, renderedIds);
+        const feedbackBefore = input.feedbackBefore;
+        if (feedbackBefore !== undefined) check(input.trigger === 'feedback' && typeof feedbackBefore === 'string' && Number.isFinite(Date.parse(feedbackBefore)), '反馈截止时间无效');
+        const snapshot = inputSnapshot(store, input.sessionId, input.command, user.settings, availableSources(user), pending, renderedIds, input.trigger === 'feedback' ? feedbackBefore ?? null : null);
         if (input.commandId) snapshot.command_event_id = input.commandId;
         if (input.trigger) snapshot.trigger = input.trigger;
+        if (feedbackBefore) snapshot.feedback_before = feedbackBefore;
         const frozen = frozenSnapshot(input.sessionId, input.frozenSnapshotId);
         const runProgress=step=>recordProgress(input.sessionId,step,path==='/api/run'?lockOwner:null);
         busy.add(input.sessionId); await runProgress({ phase: 'planning', label: '正在理解你的需求', sources: [], early_run:null }); const completedPolicies = {};
@@ -482,17 +489,17 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
             const early=[];
             const onAction=(receipt,content)=>{
               if(receipt.kind!=='recommend'||receipt.status!=='success'||!content.pending_acquisitions||!content.slate.length)return;
-              early.push((async()=>{const partial={policy_id:'joint-v1',mode:'llm',input_snapshot:snapshot,state_after:null,content_snapshot:{id:id(),hash:hash(content.items),items:content.items},slate:content.slate,reason:'',response:'',trace:[],partial:true,delivery:receipt.result.delivery};const row=await store.recordIfCurrent('run',input.sessionId,{track:'feed',result:partial,event_time:new Date().toISOString()},inputRow.sequence,lockOwner);if(row)await runProgress({phase:'retrieving',label:'正在继续寻找内容',early_run:publicRun(row)});})().catch(error=>({error})));
+              early.push((async()=>{const partial={policy_id:'joint-v1',mode:'llm',input_snapshot:snapshot,state_after:null,content_snapshot:{id:id(),hash:hash(content.items),items:content.items},slate:content.slate,reason:'',response:'',trace:[],partial:true,delivery:receipt.result.delivery};const row=await store.recordIfCurrent('run',input.sessionId,{track:'feed',result:partial,event_time:new Date().toISOString()},inputRow.sequence,lockOwner);if(!row)return;const view=publicRun(row);view.slate=await attachCovers(view.slate||[]);await runProgress({phase:'retrieving',label:'正在继续寻找内容',early_run:view});})().catch(error=>({error})));
             };
-            const lookupHistory=args=>lookupDemoHistory(store,input.sessionId,snapshot.captured_at,args);
-            const result=config||sampleMode?await executeUnifiedPolicy(snapshot,config,requestSources,{userId:user.id,sessionId:input.sessionId,sampleMode,frozen,nextPage,onTrace,onAction,lookupHistory}):await executePolicy(snapshot,'joint-v1',config,frozen,requestSources,runProgress,onTrace,nextPage);
+            const lookupHistory=args=>lookupDemoHistory(store,input.sessionId,snapshot.captured_at,args,snapshot.feedback_before||null);
+            const result=config||sampleMode?await executeUnifiedPolicy(snapshot,config,requestSources,{userId:user.id,sessionId:input.sessionId,sampleMode,frozen,nextPage,onTrace,onAction,lookupHistory,discoveryPool,mixSources:true}):await executePolicy(snapshot,'joint-v1',config,frozen,requestSources,runProgress,onTrace,nextPage);
             const earlyResults=await Promise.all(early);if(earlyResults.some(result=>result?.error))throw earlyResults.find(result=>result?.error).error;
             check(!config?.signal?.aborted,'请求已取消',499);
             const run = config||sampleMode?await store.recordIfCurrent('run',input.sessionId,{track:'feed',result,event_time:new Date().toISOString()},inputRow.sequence,lockOwner):await store.record('run',input.sessionId,{track:'feed',result,event_time:new Date().toISOString()});
             check(run,'已收到新的反馈，正在更新推荐',409);
             if (result.state_after.version !== snapshot.state.version) await store.recordIfCurrent('state',input.sessionId,{state:result.state_after,reason:'controller',run_id:run.id},inputRow.sequence,lockOwner);
             await runProgress({phase:'complete',label:'推荐已更新',early_run:null});
-            return send(res, 200, { run: publicRun(run), state: store.state(input.sessionId) });
+            const view=publicRun(run);view.slate=await attachCovers(view.slate||[]);return send(res, 200, { run: view, state: store.state(input.sessionId) });
           }
           const results = {};
           // Both policies receive the exact same immutable input. Their state proposals are never committed.
@@ -511,7 +518,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         ownSession(input.sessionId, user); check(['feedback', 'exposure', 'open', 'return'].includes(input.type), '事件类型无效');
         const content = identifyReference(input);
         check(typeof input.eventTime === 'string' && Number.isFinite(Date.parse(input.eventTime)) && Math.abs(Date.now() - Date.parse(input.eventTime)) < 86400000, '事件时间无效');
-        const common = { track: input.track, reference_id: input.referenceId, content_id: input.contentId, content_hash: content.content_hash, title: content.title, source: content.source, topic: content.topic, position: input.position, side: input.side, event_time: input.eventTime };
+        const common = { track: input.track, reference_id: input.referenceId, content_id: input.contentId, content_hash: content.content_hash, title: content.title, source: content.source, topic: content.topic, ...(Array.isArray(content.tags)&&content.tags.length?{tags:content.tags}:{}), position: input.position, side: input.side, event_time: input.eventTime };
         if (['open', 'return'].includes(input.type)) {
           const exposure = input.exposureId && store.rows.findLast(r => r.kind === 'exposure' && r.phase === 'start' && r.session_id === input.sessionId && r.track === input.track && r.side === input.side && r.reference_id === input.referenceId && r.content_id === input.contentId && r.exposure_id === input.exposureId);
           check(!input.exposureId || exposure, '关联的曝光不存在');

@@ -20,6 +20,7 @@ export function createRemoteResearchBackend({url,token}){
  }
  return {
   async info(){const value=await (await request('/v1/info')).json();if(typeof value?.ready!=='boolean'||!validResearchMethods(value.methods)||!Array.isArray(value.sources))throw Error('research backend capabilities invalid');return value;},
+  async previewCandidates(input){const value=await (await request('/v1/candidates/preview',input)).json();if(!value||!Array.isArray(value.candidate_ids)||value.candidate_ids.length!==200||new Set(value.candidate_ids).size!==200||!/^[a-f0-9]{64}$/i.test(value.candidate_set_sha256)||value.basis?.candidate_set_sha256!==value.candidate_set_sha256||JSON.stringify(value.basis).includes('"candidate_ids"'))throw Error('candidate preview invalid');return value;},
   async start(input){const id=jobId(input.job_id);return validate(await (await request('/v1/jobs',input)).json(),id,input);},
   async poll(id){jobId(id);return validate(await (await request(`/v1/jobs/${id}`)).json(),id,identities.get(id));},
   async artifact(id){

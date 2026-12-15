@@ -36,20 +36,25 @@ test('compact loading keeps the newest candidate snapshot and preserves complete
  const compact=new CloudStore(db);await compact.load(user.id,{compact:true});assert.equal(compact.rows.find(r=>r.id===old.id).result.content_snapshot.items,undefined);assert.deepEqual(compact.rows.find(r=>r.id===latest.id).result.content_snapshot.items,[{id:'new-item'}]);
  const full=new CloudStore(db);await full.load(user.id);assert.equal(full.rows.find(r=>r.id===old.id).result.content_snapshot.items[0].id,'old-item');assert.equal(full.rows.find(r=>r.id===old.id).result.trace[0].message,'old trace');
 });
-test('feedback starts a new agent decision while the previous decision is still running',async t=>{
+test('feedback waits for the running decision and can exclude reactions after it finished',async t=>{
  const {handleApi}=await import('../lib/waterfall/cloud-entry.mjs');const db=database(),env={DB:db,WATERFALL_CONFIG:JSON.stringify({apiKey:'fixture',apiBase:'https://model.example',modelName:'fixture'})};
  const identity=await handleApi(new Request('https://example.test/api/identity',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'feedback-overlap',type:'human'})}),env),cookie=identity.headers.get('set-cookie').split(';')[0];
  const req=(path,data)=>new Request('https://example.test'+path,{method:'POST',headers:{cookie,'content-type':'application/json'},body:JSON.stringify(data)});
  const session=await (await handleApi(req('/api/session',{consent:true,recordKind:'human',interests:[]}),env)).json(),sid=session.session.session_id,store=new CloudStore(db);await store.load(session.session.user_id);
  const card={id:'item-1',title:'旧内容',source:'bilibili',topic:'摄影'};const first=await store.record('run',sid,{track:'feed',result:{slate:[card],content_snapshot:{id:'c',items:[card]}}});
- let release,announce,calls=0,secondObservation;const started=new Promise(resolve=>{announce=resolve}),gate=new Promise(resolve=>{release=resolve});
- t.mock.method(globalThis,'fetch',async(url,options)=>{if(new URL(url).hostname==='hn.algolia.com')return Response.json({hits:[{objectID:'123',title:'新摄影内容'}]});const obs=JSON.parse(JSON.parse(options.body).messages[1].content).observation;let action;if(++calls===1){announce();await gate;action={action_id:'keep',kind:'idle',arguments:{mode:'keep'}};}else{secondObservation=obs;action=obs.environment.candidate_pool.length?{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:[obs.environment.candidate_pool[0].id],delivery:'replace_pending'}}:{action_id:'get',kind:'acquire',arguments:{source_ids:['hackernews'],query:'摄影',mode:'search',content_types:['text'],limit:10}};}return Response.json({choices:[{message:{content:JSON.stringify({decision_id:obs.decision_id,actions:[{...action,evidence_refs:[],depends_on:[]}]})}}]});});
+ let release,announce;const observations=[],started=new Promise(resolve=>{announce=resolve}),gate=new Promise(resolve=>{release=resolve});
+ t.mock.method(globalThis,'fetch',async(url,options)=>{if(new URL(url).hostname==='hn.algolia.com')return Response.json({hits:[{objectID:'123',title:'新摄影内容'}]});const obs=JSON.parse(JSON.parse(options.body).messages[1].content).observation;observations.push(obs);const action=observations.length===1?{action_id:'keep',kind:'idle',arguments:{mode:'keep'}}:obs.environment.candidate_pool.length?{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:[obs.environment.candidate_pool[0].id],delivery:'replace_pending'}}:{action_id:'get',kind:'acquire',arguments:{source_ids:['hackernews'],query:'摄影',mode:'search',content_types:['text'],limit:10}};if(observations.length===1){announce();await gate;}return Response.json({choices:[{message:{content:JSON.stringify({decision_id:obs.decision_id,actions:[{...action,evidence_refs:[],depends_on:[]}]})}}]});});
  const old=handleApi(req('/api/run',{sessionId:sid,command:'',trigger:'prefetch'}),env);await started;
+ const likedAt='2026-12-14T01:00:00.000Z';
  try{
-  const feedback=await handleApi(req('/api/event',{sessionId:sid,type:'feedback',track:'feed',referenceId:first.id,contentId:card.id,position:1,value:'dislike',eventTime:new Date().toISOString()}),env);assert.equal(feedback.status,201);
-  const next=await Promise.race([handleApi(req('/api/run',{sessionId:sid,command:'',trigger:'feedback'}),env),new Promise((_,reject)=>setTimeout(()=>reject(new Error('new agent did not start')),1000))]);
-  const result=await next.json();assert.equal(next.status,200,JSON.stringify(result));assert(secondObservation.behavior_events.some(x=>x.value==='dislike'));assert.equal(result.run.slate[0].title,'新摄影内容');
- }finally{release();assert.equal((await old).status,409);}
+  const feedback=await handleApi(req('/api/event',{sessionId:sid,type:'feedback',track:'feed',referenceId:first.id,contentId:card.id,position:1,value:'dislike',eventTime:likedAt}),env);assert.equal(feedback.status,201);
+  const blocked=await handleApi(req('/api/run',{sessionId:sid,command:'',trigger:'feedback',feedbackBefore:likedAt}),env);assert.equal(blocked.status,409);
+ }finally{release();}
+ assert.equal((await old).status,200);
+ const excluded=await handleApi(req('/api/run',{sessionId:sid,command:'',trigger:'feedback',feedbackBefore:'2026-12-13T00:00:00.000Z'}),env),excludedBody=await excluded.json();
+ assert.equal(excluded.status,200,JSON.stringify(excludedBody));assert.equal(observations.at(-1).behavior_events.some(event=>event.value==='dislike'),false);
+ const included=await handleApi(req('/api/run',{sessionId:sid,command:'',trigger:'feedback'}),env),includedBody=await included.json();
+ assert.equal(included.status,200,JSON.stringify(includedBody));assert.equal(observations.at(-1).behavior_events.some(event=>event.value==='dislike'),true);assert.equal(includedBody.run.slate[0].title,'新摄影内容');
  const progress=await db.prepare('SELECT payload FROM progress WHERE session_id=?').bind(sid).first();assert.equal(JSON.parse(progress.payload).phase,'complete');
 });
 test('cloud feed calls the shared agent core and delivers a larger real-source batch',async t=>{
@@ -64,12 +69,14 @@ test('cloud feed calls the shared agent core and delivers a larger real-source b
  assert(exported.decisions.some(d=>d.phase==='unified'&&d.normalized_output?.actions?.some(a=>a.kind==='recommend')));
  const callsView=await (await handleApi(new Request(`https://example.test/api/model-calls?sessionId=${session.session.session_id}`,{headers:{cookie}}),env)).json();assert(callsView.calls.unified);
 });
-test('a newer feedback prevents committing an older cloud recommendation',async()=>{
+test('feedback during a decision does not discard it, but clearing the feed does',async()=>{
  const db=database(),accounts=new CloudAccounts(db),user=(await accounts.selectIdentity({username:'freshness',type:'human'})).user;
  const first=new CloudStore(db);await first.load(user.id);await first.add('session',{session_id:'s',user_id:user.id,participant_id:user.id,record_kind:'human'});
- const input=await first.record('input','s',{track:'feed'});const other=new CloudStore(db);await other.load(user.id);await other.record('feedback','s',{track:'feed',value:'dislike'});
- assert.equal(await first.recordIfCurrent('run','s',{track:'feed',result:{}},input.sequence),null);
- assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='run'").bind().first()).n,0);
+ const input=await first.record('input','s',{track:'feed'});const other=new CloudStore(db);await other.load(user.id);await other.record('feedback','s',{track:'feed',value:'dislike'});await other.record('command','s',{track:'feed',text:'稍后看'});
+ assert.ok(await first.recordIfCurrent('run','s',{track:'feed',result:{}},input.sequence));
+ const resetInput=await first.record('input','s',{track:'feed'});await other.record('feed_reset','s',{track:'interface'});
+ assert.equal(await first.recordIfCurrent('run','s',{track:'feed',result:{}},resetInput.sequence),null);
+ assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='run'").bind().first()).n,1);
 });
 test('a replaced agent cannot commit even when no later feedback was recorded',async()=>{
  const db=database(),user=(await new CloudAccounts(db).selectIdentity({username:'owner-freshness',type:'human'})).user,store=new CloudStore(db);await store.load(user.id);
@@ -77,15 +84,15 @@ test('a replaced agent cannot commit even when no later feedback was recorded',a
  await db.prepare('INSERT INTO active_operations (user_id,owner,kind,expires_at) VALUES (?,?,?,?)').bind(user.id,'new-owner','/api/run',Date.now()+10000).run();
  assert.equal(await store.recordIfCurrent('run','s',{result:{}},input.sequence,'old-owner'),null);
 });
-test('a newer command rejects a stale cloud result across requests',async t=>{
+test('a command saved during a decision does not discard that decision',async t=>{
  const {handleApi}=await import('../lib/waterfall/cloud-entry.mjs');const db=database(),env={DB:db,WATERFALL_CONFIG:JSON.stringify({apiKey:'fixture',apiBase:'https://model.example',modelName:'fixture'})};
  const identity=await handleApi(new Request('https://example.test/api/identity',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'stale-cloud',type:'human'})}),env),cookie=identity.headers.get('set-cookie').split(';')[0];
  const req=(path,data)=>new Request('https://example.test'+path,{method:'POST',headers:{cookie,'content-type':'application/json'},body:JSON.stringify(data)});
  const session=await (await handleApi(req('/api/session',{consent:true,recordKind:'human',interests:[]}),env)).json(),sid=session.session.session_id;let release,announce;const started=new Promise(resolve=>{announce=resolve}),gate=new Promise(resolve=>{release=resolve});
  t.mock.method(globalThis,'fetch',async(_address,options)=>{const obs=JSON.parse(JSON.parse(options.body).messages[1].content).observation;announce();await gate;return Response.json({choices:[{message:{content:JSON.stringify({decision_id:obs.decision_id,actions:[{action_id:'keep',kind:'idle',arguments:{mode:'keep'},evidence_refs:[],depends_on:[]}]})}}]});});
  const running=handleApi(req('/api/run',{sessionId:sid,command:'旧要求'}),env);await started;let result;
- try{assert.equal((await handleApi(req('/api/interaction',{sessionId:sid,type:'command',text:'新要求',eventTime:new Date().toISOString()}),env)).status,201);}finally{release();result=await running;}
- assert.equal(result.status,409);assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='run'").bind().first()).n,0);
+ try{assert.equal((await handleApi(req('/api/interaction',{sessionId:sid,type:'command',text:'新要求',eventTime:new Date().toISOString()}),env)).status,201);assert.equal((await handleApi(req('/api/run',{sessionId:sid,command:'新要求',trigger:'command'}),env)).status,409);}finally{release();result=await running;}
+ assert.equal(result.status,200,JSON.stringify(await result.clone().json()));assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='run'").bind().first()).n,1);
 });
 test('cloud session changes preserve prior session-scoped state and context',async()=>{
  const {startSession}=await import('../lib/waterfall/core.mjs');const db=database(),accounts=new CloudAccounts(db),user=(await accounts.selectIdentity({username:'history-owner',type:'human'})).user,store=new CloudStore(db);await store.load(user.id);

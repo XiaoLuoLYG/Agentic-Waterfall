@@ -1,6 +1,6 @@
 import {check,hash} from './core.mjs';
 
-const fields=['id','value','text','content_id','content_hash','reference_id','exposure_id','position','session_id','title','topic','source','visible_ms','event_time','available_at'];
+const fields=['id','value','text','content_id','content_hash','reference_id','exposure_id','position','session_id','title','topic','source','tags','visible_ms','event_time','available_at'];
 
 // The confirmation page and every method consume this same natural-history projection.
 export function researchPublicInput(snapshot,history=[],userId){

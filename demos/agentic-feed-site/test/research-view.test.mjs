@@ -83,6 +83,30 @@ test('the confirmation preview keeps full evidence and sources collapsed while s
  assert.match(html,/behavior-59/);assert.match(html,/近期指令-0/);assert.match(html,/完整来源配置/);
  assert.match(visible,/waterfall、clawrec、i2agent、general、fixed/);
  assert.match(visible,/articles · 图文库、videos · 视频库/);
+ assert.match(visible,/本次准备没有候选生成依据/);
+});
+
+test('the confirmation preview shows how the 200 candidates were chosen without revealing the cards',async t=>{
+ const get=dom(t),input=preparation('blind');
+ input.candidate_basis={positives:[{title:'已点开的相机',action:'open',event_time:'2026-03-01T00:00:00Z',match:'content_hash',tags:['camera'],keywords:[],recalls:[{kind:'tag',key:'camera',count:10}]},{title:'量子相机',action:'like',event_time:'2026-03-02T00:00:00Z',match:'ref-*',tags:[],keywords:['量子','相机'],recalls:[{kind:'title',keywords:['量子','相机'],count:8}]}],tag_recall_total:10,title_recall_total:8,random_fill_count:182,candidate_set_sha256:'ab'.repeat(32)};
+ const view=createResearchView({getSession:()=>({session_id:'account-A'}),notice:()=>{},onPreparing:()=>{},api:async path=>path==='/api/research/prepare'?{preparation:input}:{study:null}});
+ await view.enter('blind');await get('#researchStart').handlers.click();
+ const html=get('#researchPreparation').innerHTML;
+ assert.match(html,/200张候选的生成依据/);assert.match(html,/已点开的相机 · 点开 · 2026-03-01T00:00:00Z/);assert.match(html,/身份匹配：content_hash/);
+ assert.match(html,/保留标签：camera（用上 10 张）/);assert.match(html,/量子相机 · 点赞/);assert.match(html,/身份匹配：ref-\*/);assert.match(html,/标题关键词：量子、相机/);
+ assert.match(html,/标签 camera：10 张/);assert.match(html,/关键词 量子、相机：8 张/);assert.match(html,/标签召回 10 张。用上的标签：camera 10 张。标题召回 8 张，随机补齐 182 张/);
+ assert.match(html,/候选集 hash：abababab/);assert.equal(html.includes('SECRET-POOL-CARD'),false);assert.equal(html.includes('candidate_ids'),false);
+});
+
+test('blind media cards use the discovery cover, play mark, and duration',async t=>{
+ const get=dom(t);
+ const study={id:'study',mode:'blind',completed:0,total:1,stopped:false,pairs:[{id:'q',answered:false,A:[{id:'video',title:'现场',summary:'舞台',source:'youtube',modality:'video',duration:90,url:'https://www.youtube.com/watch?v=abcdefghijk'}],B:[{id:'text',title:'词条',summary:'说明',source:'wikipedia-zh',modality:'text',url:'https://zh.wikipedia.org/wiki/Example'}]}]};
+ const view=createResearchView({getSession:()=>({session_id:'account-A'}),notice:()=>{},onPreparing:()=>{},api:async path=>path.startsWith('/api/research/current')?{study}:{study:null}});
+ await view.enter('blind');
+ const html=get('#researchContent').innerHTML;
+ assert.match(html,/research-card media-card/);assert.match(html,/media-link/);assert.match(html,/视频 · 1:30/);
+ assert.match(html,/https:\/\/i\.ytimg\.com\/vi\/abcdefghijk\/hqdefault\.jpg/);assert.match(html,/YouTube/);
+ assert.match(html,/class="research-card" data-item="text"/);assert.match(html,/中文维基/);assert.match(html,/打开原内容/);
 });
 
 test('a delayed start cannot show the previous account study after reset',async t=>{

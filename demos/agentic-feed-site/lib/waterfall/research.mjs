@@ -2,6 +2,7 @@ import {check,exact,hash,id,comparisonAssignment,collectionProfile} from './core
 import {createHash} from 'node:crypto';
 import {researchPublicInput} from './research-input.mjs';
 import {RESEARCH_METHODS as METHODS,validResearchMethods,sameResearchMethods} from './research-methods.mjs';
+import {attachCovers} from './cover-image.mjs';
 
 const itemFields=['id','title','summary','source','modality','url','image_url','duration','published_at','content_hash'];
 const publicItem=item=>Object.fromEntries(itemFields.filter(key=>item[key]!==undefined).map(key=>[key,item[key]]));
@@ -19,6 +20,12 @@ export function publicStudy(store,study){
   items:study.items.map(question=>({id:question.id,item:question.item,answered:byQuestion.has(question.id)})),
   pairs:study.pairs.map(pair=>({id:pair.id,A:pair.A,B:pair.B,unavailable:pair.unavailable,same_content:pair.same_content,answered:byQuestion.has(pair.id)})),
   method_count:(study.method_ids||METHODS).length,incomplete_methods:(study.method_ids||METHODS).filter(id=>!methodResults(study).some(method=>method.method_id===id&&method.status==='submitted'&&method.slate?.length===5)).length,completed:saved.length,total:study.mode==='rating'?study.items.length:study.pairs.length};
+}
+async function visibleStudy(store,study){
+ const view=publicStudy(store,study);if(!view)return view;
+ const items=await Promise.all((view.items||[]).map(async question=>question?.item?{...question,item:(await attachCovers([question.item]))[0]}:question));
+ const pairs=await Promise.all((view.pairs||[]).map(async pair=>({...pair,A:await attachCovers(pair.A||[]),B:await attachCovers(pair.B||[])})));
+ return {...view,items,pairs};
 }
 
 export function assertResearchExportable(store,sessionId){
@@ -116,13 +123,13 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   const frozen={...raw,unavailable_sources,state:{version:1,...public_input.provided_profile,memory:'',context:''},candidate_pool:[],previous_slate_ids:[],available_sources:sources,original_source_catalog:raw.available_sources||[]};delete frozen.hash;frozen.hash=hash(frozen);
   return {snapshot:frozen,history,public_input,sources,unavailable_sources,collection_profile_id:persona.profile_id,collection_subset:persona.subset,fingerprint:hash({...(persona.profile_id?{collection_profile_id:persona.profile_id}:{}),public_input,settings:user.settings,sources,backend:{methods:info?.methods,model:info?.model,catalog_sha256:info?.catalog_sha256,source_sha256:info?.source_sha256}})};
  };
- const payload=prep=>({job_id:prep.id,user_id:user.id,session_id:session.session_id,mode:prep.mode,context_hash:prep.context_hash,method_ids:prep.methods,snapshot:prep.snapshot,history:prep.history,data_origin:prep.snapshot.qa_environment?.data_origin==='test_only'?'test_only':session.record_kind==='human'?'human':'synthetic'});
+ const payload=prep=>({job_id:prep.id,user_id:user.id,session_id:session.session_id,mode:prep.mode,context_hash:prep.context_hash,method_ids:prep.methods,snapshot:prep.snapshot,history:prep.history,data_origin:prep.snapshot.qa_environment?.data_origin==='test_only'?'test_only':session.record_kind==='human'?'human':'synthetic',...(prep.candidate_ids?{frozen_candidates:{candidate_ids:prep.candidate_ids,candidate_set_sha256:prep.candidate_set_sha256}}:{})});
  const finish=async(prep,job)=>{
   check(job?.job_id===prep.id&&job.user_id===user.id&&job.session_id===session.session_id,'计算任务身份不匹配',502);
   check(['queued','running','succeeded','failed','interrupted'].includes(job.status),'计算任务状态无效',502);
   if(['failed','interrupted'].includes(job.status)){await store.recordOnce('research_job_status',session.session_id,`research-job-status:${prep.id}:${job.status}`,{track:'evaluation',preparation_id:prep.id,status:job.status,error:job.error});return {pending:{id:prep.id,status:job.status,error:job.error}};}
   if(job.status!=='succeeded')return {pending:{id:prep.id,status:job.status}};
-  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing)return {study:publicStudy(store,existing)};
+  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing)return {study:await visibleStudy(store,existing)};
   const summary=job.summary;check(summary&&Array.isArray(summary.methods)&&sameResearchMethods(summary.methods.map(method=>method.method_id),prep.methods||METHODS)&&summary.methods.every(method=>METHODS.includes(method.method_id)&&Array.isArray(method.slate)&&['submitted','failed','not_applicable'].includes(method.status)),'参评系统交付无效',502);
   check(archive?.put&&archive?.get,'私有原始归档尚未配置',503);
   const data=await bytes(await backend.artifact(prep.id));verifyGzip(data,job.artifact);
@@ -131,7 +138,7 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   const cleanSummary={run_id:summary.run_id,artifact_version:summary.artifact_version,data_origin:payload(prep).data_origin,methods:smallMethods(summary.methods),environment:{...summary.environment,collection_subset:prep.collection_subset||'general',reference_trajectory:'shared_prefix'},costs:summary.costs};
   const record={track:'evaluation',mode:prep.mode,preparation_id:prep.id,collection_profile_id:prep.collection_profile_id||null,collection_subset:prep.collection_subset||'general',protocol:'awf-evaluation/4.0',method_ids:[...prep.methods],annotation_policy:'evaluation_only',context_hash:prep.context_hash,public_input:prep.public_input,summary:cleanSummary,artifact_ref,...questions(cleanSummary,prep.mode)};
   check(Buffer.byteLength(JSON.stringify(record))<900000,'评测摘要过大',502);
-  const study=await store.recordOnce('research_study',session.session_id,`research-study:${prep.id}`,record);return {study:publicStudy(store,study)};
+  const study=await store.recordOnce('research_study',session.session_id,`research-study:${prep.id}`,record);return {study:await visibleStudy(store,study)};
  };
  if(req.method==='GET'&&path==='/api/research/data'){
   const studies=store.rows.filter(row=>(row.kind==='research_study'||legacy(row))&&store.session(row.session_id).user_id===user.id).map(study=>{
@@ -168,16 +175,22 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   const mode=url.searchParams.get('mode');check(!mode||['rating','blind'].includes(mode),'评测类型无效');
   const pending=store.rows.findLast(row=>row.kind==='research_job'&&row.session_id===session.session_id&&(!mode||row.mode===mode));
   const completed=pending&&store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===pending.preparation_id);
-  if(completed){send(200,{study:publicStudy(store,completed),full_comparison_available:!!backend&&!!archive});return true;}
+  if(completed){send(200,{study:await visibleStudy(store,completed),full_comparison_available:!!backend&&!!archive});return true;}
   if(pending){const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===pending.preparation_id);check(backend&&prep,'参评系统后端尚未配置',503);let job;try{job=await backend.poll(prep.id);}catch(error){if(error.status===404)job=await backend.start(payload(prep));else check(false,'参评系统计算后端暂不可用，请稍后重新连接',503);}send(200,{...await finish(prep,job),full_comparison_available:!!backend&&!!archive});return true;}
-  const study=store.rows.findLast(row=>row.kind==='research_study'&&row.session_id===session.session_id&&(!mode||row.mode===mode));send(200,{study:publicStudy(store,study),full_comparison_available:!!backend&&!!archive});return true;
+  const study=store.rows.findLast(row=>row.kind==='research_study'&&row.session_id===session.session_id&&(!mode||row.mode===mode));send(200,{study:await visibleStudy(store,study),full_comparison_available:!!backend&&!!archive});return true;
  }
  if(req.method==='POST'&&path==='/api/research/prepare'){
   exact(input,['sessionId','mode']);check(['rating','blind'].includes(input.mode),'评测类型无效');
-  const info=await capabilities(),shared=await context(info),ready=!!info&&!!archive?.put&&!!archive?.get&&shared.sources.length>0;
-  const previous=store.rows.findLast(row=>row.kind==='research_preparation'&&row.session_id===session.session_id&&row.mode===input.mode&&row.fingerprint===shared.fingerprint&&row.backend_ready===ready&&!store.rows.some(job=>job.kind==='research_job'&&job.preparation_id===row.id));
-  const preparation=previous||await store.record('research_preparation',session.session_id,{track:'evaluation',user_id:user.id,mode:input.mode,captured_at:shared.snapshot.captured_at,context_hash:hash(shared.snapshot),backend_ready:ready,methods:info?.methods||[],deferred_methods:info?.methods?METHODS.filter(id=>!info.methods.includes(id)):[],sources:shared.sources,backend_info:info,...shared});
-  const visible=Object.fromEntries(['id','mode','captured_at','context_hash','public_input','methods','deferred_methods','sources','unavailable_sources','backend_ready','collection_subset'].map(key=>[key,preparation[key]]));send(previous?200:201,{preparation:visible});return true;
+  const info=await capabilities(),shared=await context(info),ready=!!info&&!!archive?.put&&!!archive?.get&&shared.sources.length>0,context_hash=hash(shared.snapshot);
+  let preview=null;
+  if(ready&&typeof backend?.previewCandidates==='function'){
+   let raw;try{raw=await backend.previewCandidates({user_id:user.id,context_hash,public_input:shared.public_input});}catch{check(false,'候选依据暂时无法生成，请稍后重试',503);}
+   check(raw&&Array.isArray(raw.candidate_ids)&&raw.candidate_ids.length===200&&new Set(raw.candidate_ids).size===200&&raw.candidate_ids.every(id=>typeof id==='string'&&id)&&/^[a-f0-9]{64}$/i.test(raw.candidate_set_sha256)&&raw.basis?.candidate_set_sha256===raw.candidate_set_sha256&&!JSON.stringify(raw.basis).includes('"candidate_ids"'),'候选依据无效',502);
+   preview=raw;
+  }
+  const previous=store.rows.findLast(row=>row.kind==='research_preparation'&&row.session_id===session.session_id&&row.mode===input.mode&&row.fingerprint===shared.fingerprint&&row.backend_ready===ready&&(preview?row.candidate_set_sha256===preview.candidate_set_sha256:!row.candidate_set_sha256)&&!store.rows.some(job=>job.kind==='research_job'&&job.preparation_id===row.id));
+  const preparation=previous||await store.record('research_preparation',session.session_id,{track:'evaluation',user_id:user.id,mode:input.mode,captured_at:shared.snapshot.captured_at,context_hash,backend_ready:ready,methods:info?.methods||[],deferred_methods:info?.methods?METHODS.filter(id=>!info.methods.includes(id)):[],sources:shared.sources,backend_info:info,...shared,...(preview?{candidate_ids:preview.candidate_ids,candidate_set_sha256:preview.candidate_set_sha256,candidate_basis:preview.basis}:{})});
+  const visible=Object.fromEntries(['id','mode','captured_at','context_hash','public_input','methods','deferred_methods','sources','unavailable_sources','backend_ready','collection_subset','candidate_basis'].map(key=>[key,preparation[key]]));send(previous?200:201,{preparation:visible});return true;
  }
  if(req.method==='POST'&&path==='/api/research/curate'){
   exact(input,['sessionId','studyId','disposition']);check(['keep','exclude','pending'].includes(input.disposition),'数据保留状态无效');
@@ -188,12 +201,12 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
  }
  if(req.method==='POST'&&path==='/api/research/stop'){
   exact(input,['sessionId','studyId']);const study=ownedStudy(input.studyId);
-  if(!researchStopped(store,study.id))await store.recordOnce('research_stop',study.session_id,`research-stop:${study.id}`,{track:'evaluation',study_id:study.id,reason:'participant_stop',legacy:legacy(study),missing_answers_preserved:true,annotation_policy:'evaluation_only'});send(201,{study:publicStudy(store,study)});return true;
+  if(!researchStopped(store,study.id))await store.recordOnce('research_stop',study.session_id,`research-stop:${study.id}`,{track:'evaluation',study_id:study.id,reason:'participant_stop',legacy:legacy(study),missing_answers_preserved:true,annotation_policy:'evaluation_only'});send(201,{study:await visibleStudy(store,study)});return true;
  }
  if(req.method==='POST'&&path==='/api/research/start'){
   exact(input,['sessionId','mode','preparationId']);check(typeof input.preparationId==='string','请先查看并确认本组共同输入',400);check(['rating','blind'].includes(input.mode),'评测类型无效');
   const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===input.preparationId&&row.session_id===session.session_id&&row.user_id===user.id&&row.mode===input.mode);check(prep,'共同输入准备记录不存在',404);
-  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing){send(200,{study:publicStudy(store,existing)});return true;}
+  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing){send(200,{study:await visibleStudy(store,existing)});return true;}
   check(prep.backend_ready&&backend&&archive?.put,'参评系统计算后端或私有归档暂不可用',503);
   const already=store.rows.find(row=>row.kind==='research_job'&&row.preparation_id===prep.id);
   if(!already){const info=await capabilities();check(info,'参评系统计算后端暂不可用',503);const current=await context(info);check(current.fingerprint===prep.fingerprint,'共同输入已变化，请重新查看并确认',409);await store.recordOnce('research_job',session.session_id,`research-job:${prep.id}`,{track:'evaluation',mode:prep.mode,preparation_id:prep.id,status:'queued',context_hash:prep.context_hash});}
@@ -262,7 +275,7 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   rubric_version:study.mode==='rating'?'interest-0-3/v1':'list-preference/v1',...(study.mode==='rating'?{content_id:question.item.id}:{}),
   evaluated_at:new Date().toISOString(),annotation_policy:'evaluation_only',label_use:'evaluation_only_never_controller_input'});}
  catch(error){if(/unique/i.test(error.message))check(false,'本题已经作答',409);throw error;}
- send(201,{saved:true,study:publicStudy(store,study)});return true;
+ send(201,{saved:true,study:await visibleStudy(store,study)});return true;
 }
 
 export function researchMetrics(rows){
