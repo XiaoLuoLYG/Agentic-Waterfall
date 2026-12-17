@@ -39,7 +39,7 @@ export function demoInput(snapshot,{userId,sessionId}){
  const behavior=structuredClone(snapshot.behavior||[]).map(row=>row.type==='feedback'&&row.value==='comment'?{...row,source_channels:['behavior','expression']}:row);
  const dialogue=(snapshot.recent_commands||[]).map(c=>({id:c.id,role:'user',text:c.command,available_at:c.available_at}));
  for(const row of behavior)if(row.type==='feedback'&&row.value==='comment'&&row.text)dialogue.push({id:row.id,role:'user',text:row.text,available_at:row.available_at,source_channels:['behavior','expression']});
- if(snapshot.command)dialogue.push({id:snapshot.command_event_id||snapshot.id,role:'user',text:snapshot.command,available_at:snapshot.captured_at});
+ if(snapshot.command&&!dialogue.some(row=>row.id===(snapshot.command_event_id||snapshot.id)))dialogue.push({id:snapshot.command_event_id||snapshot.id,role:'user',text:snapshot.command,available_at:snapshot.captured_at});
  const items=(snapshot.candidate_pool||[]).map(item=>({id:item.id,title:item.title,abstract:item.summary,source_id:item.source,content_type:item.modality,url:item.url,content_hash:item.content_hash,published_at:item.published_at}));
  return {observation:{schema_version:'agentic-waterfall-v1',decision_id:snapshot.id,user_id:userId,session_id:sessionId,observed_at:snapshot.captured_at,trigger:snapshot.trigger||'demo',dialogue,behavior_events:behavior,user_state:{version:state.version,records},environment:{candidate_pool:items,sources:structuredClone(snapshot.available_sources||[]),pending_queue:structuredClone(snapshot.previous_slate_ids||[]),visible_item_ids:structuredClone(snapshot.rendered_ids||[])}}};
 }

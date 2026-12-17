@@ -141,7 +141,7 @@ test('truncated or invalid JSON gets a short diagnostic and a fresh agent respon
       calls++;const {observation,context}=JSON.parse(request.messages[1].content);
       assert.deepEqual(observation.environment.recommendation_constraints.allowed_candidate_indices,Array.from({length:101},(_,i)=>i+1));
       assert.equal(context.output_requirements.candidate_count,101);
-      assert.match(context.output_requirements.recommendation,/Use only allowed_candidate_indices/);
+      assert.match(context.output_requirements.recommendation,/candidate_scores/);
       if(calls===1)return {attempt_id:'broken',finish_reason,content:broken};
       assert.equal(context.previous_output_error.error,expectedError);
       assert(request.messages.every(message=>!message.content.includes('UNTRUSTED_REPEAT')));

@@ -48,7 +48,7 @@ test('the read-only system profile matches the model input and excludes the priv
  const text=JSON.stringify(profile.body.model_profile);assert.ok(text.includes('偏好具体的入门步骤'));assert.ok(text.includes('近期关注摄影'));assert.ok(!text.includes('HIDDEN_ONLY'));
  let actual;
  t.mock.method(globalThis,'fetch',async(url,options)=>{assert.equal(String(url),'https://model.example/v1/chat/completions');actual=JSON.parse(JSON.parse(options.body).messages[1].content).observation.user_state;throw Error('stop after inspecting the model input');});
- assert.equal((await a.api('/api/run',{sessionId:sid,command:''})).status,502);
+ assert.equal((await a.api('/api/run',{sessionId:sid,discoveryMethod:'waterfall',command:''})).status,502);
  assert.deepEqual(profile.body.model_profile,actual);
 });
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture,account} from './research-api-fixture.mjs';
-import {ONLINE_METHODS,validResearchMethods} from '../lib/waterfall/research-methods.mjs';
+import {ONLINE_METHODS,validResearchMethods,unseenResearchSlate} from '../lib/waterfall/research-methods.mjs';
 
 test('online four-method blind study freezes its roster and does not invent a missing BGE result',async()=>{
  const f=fixture({methods:ONLINE_METHODS}),a=await account(f.env,'four-methods');
@@ -10,8 +10,14 @@ test('online four-method blind study freezes its roster and does not invent a mi
  await a.api('/api/research/start',{sessionId:a.sid,mode:'blind',preparationId:prep.id});
  f.jobs.get(prep.id).status='succeeded';
  const {study}=(await a.api(`/api/research/current?sessionId=${a.sid}&mode=blind`)).body;
- assert.equal(study.total,3);assert.equal(study.incomplete_methods,0);
- assert.equal(study.method_count,4);assert.deepEqual(f.jobs.get(prep.id).method_ids,ONLINE_METHODS);
+ assert.equal(study.total,ONLINE_METHODS.length-1);assert.equal(study.incomplete_methods,0);
+ assert.equal(study.method_count,ONLINE_METHODS.length);assert.deepEqual(f.jobs.get(prep.id).method_ids,ONLINE_METHODS);
+});
+
+test('a discovery page keeps each method ranking but skips cards already on screen',()=>{
+ const items=[{id:'a',title:'A'},{id:'b',title:'B'},{id:'c',title:'C'}];
+ assert.deepEqual(unseenResearchSlate(['a','b','c'],items,['a'],2).map(item=>item.id),['b','c']);
+ assert.deepEqual(unseenResearchSlate(['a','a','b'],items,[],5).map(item=>item.id),['a','b']);
 });
 
 test('method capabilities reject duplicates, unknown methods and a missing reference method',()=>{

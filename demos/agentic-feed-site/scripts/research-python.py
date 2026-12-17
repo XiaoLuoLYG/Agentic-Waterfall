@@ -57,6 +57,34 @@ def main():
                 value = search(path / 'index', request['query'])
                 value['catalog_sha256'] = json.loads((path / 'index/index.json').read_text())['catalog_sha256']
                 value['catalog_count'] = len(catalog)
+    elif operation == 'tfidf':
+        sys.path.insert(0, str(root / 'tfidf'))
+        from tfidf_predict import fit_catalog, rank_candidates
+        corpus = {}
+        for item in request['corpus']:
+            if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not isinstance(item.get('text'), str):
+                raise ValueError('invalid tfidf corpus item')
+            corpus[item['id']] = item['text']
+        history = request['history']
+        candidate_ids = request['candidate_ids']
+        if not isinstance(history, list) or any(not isinstance(text, str) for text in history) or not isinstance(candidate_ids, list):
+            raise ValueError('invalid tfidf ranking input')
+        order, nonzero = rank_candidates(fit_catalog(corpus), history, candidate_ids)
+        value = {'ordered_item_ids': order, 'nonzero_candidates': nonzero}
+    elif operation == 'recagent':
+        sys.path.insert(0, str(root / 'recagent'))
+        from mind import card, run_fixed_pool
+
+        def model(source):
+            print(json.dumps({'type': 'model_request', 'request': source}, ensure_ascii=False), flush=True)
+            response = json.loads(sys.stdin.readline())
+            if response.get('type') != 'model_response':
+                raise RuntimeError(response.get('error', 'Node model transport failed'))
+            return response['value']
+
+        history = [card(item) for item in request['history']]
+        cards = [card(item) for item in request['candidates']]
+        value = run_fixed_pool(request['user_id'], history, cards, model, request.get('decision_id') or 'research')
     elif operation == 'search':
         # Retained for isolated offline tests; the live runner never requests this operation.
         sys.path.insert(0, str(root / 'simbench'))

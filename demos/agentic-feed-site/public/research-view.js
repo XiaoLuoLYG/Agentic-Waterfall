@@ -20,9 +20,17 @@ function preview(item){
  const title=esc(item.title);
  return `<article class="research-card${media?' media-card':''}" data-item="${esc(item.id)}">${frame}<div class="card-body"><p class="card-source">${esc(sourceNames[item.source]||item.source||'')}</p><h2>${open?`<a ${open}>${title}</a>`:title}</h2>${item.summary?`<p class="card-summary">${esc(item.summary)}</p>`:''}${media?'':open?`<a ${open}>打开原内容 ↗</a>`:''}</div></article>`;
 }
-function sharedInput(input){
+const methodLabels={waterfall:'Waterfall',clawrec:'ClawRec',i2agent:'i2Agent','generic-agent':'generic-agent',mars:'MARS',recagent:'RecAgent',tfidf:'TF-IDF','fixed-retrieval':'BM25＋BGE'};
+function expandHistory(value,evidence){
+ if(!value||typeof value!=='object')return value;
+ if(value.uses_shared_evidence)return evidence;
+ if(Array.isArray(value))return value.map(item=>expandHistory(item,evidence));
+ return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,expandHistory(item,evidence)]));
+}
+function sharedInput(input,histories){
  const evidence=input?.evidence||[],commands=evidence.filter(event=>event.type==='command'&&event.text).slice(-5);
- return `<h3>共同原始画像</h3><pre tabindex="0">${json(input?.provided_profile)}</pre><h3>正常浏览与近期指令（共 ${evidence.length} 条）</h3><p>最近指令（最多 5 条）：${commands.length?commands.map(event=>esc(event.text)).join('；'):'暂无'}</p><details><summary>查看完整行为输入</summary><pre tabindex="0">${json(evidence)}</pre></details>`;
+ const blocks=Object.entries(histories||{}).map(([id,entry])=>`<h4>${esc(methodLabels[id]||id)}</h4>${entry.note?`<p class="history-note">${esc(entry.note)}</p>`:''}<pre tabindex="0">${json(expandHistory(entry.profile??entry,evidence))}</pre>`).join('');
+ return `<h3>共同原始画像</h3><pre tabindex="0">${json(input?.provided_profile)}</pre><h3>送给各系统的历史画像（共同行为 ${evidence.length} 条）</h3><p>最近指令（最多 5 条）：${commands.length?commands.map(event=>esc(event.text)).join('；'):'暂无'}</p><details><summary>查看送给各系统的历史画像</summary>${blocks||`<pre tabindex="0">${json(evidence)}</pre>`}</details>`;
 }
 function markedTags(item){
  const recallByTag=new Map((item.recalls||[]).filter(recall=>recall.kind==='tag').map(recall=>[recall.key,recall]));
@@ -40,13 +48,15 @@ function usedTagSummary(basis){
  return used.length?used.join('、'):'无';
 }
 function candidateBasis(basis){
- if(!basis)return '<h3>200张候选的生成依据</h3><p>本次准备没有候选生成依据。</p>';
+ if(!basis)return '<h3>候选的生成依据</h3><p>本次准备没有候选生成依据。</p>';
  const action={open:'点开',like:'点赞',save:'收藏'},matched={content_hash:'content_hash',content_id:'content_id','ref-*':'ref-*'};
+ const count=Number.isInteger(basis.candidate_count)?basis.candidate_count:(basis.tag_recall_total||0)+(basis.title_recall_total||0)+(basis.random_fill_count||0);
  const items=(basis.positives||[]).map(item=>{
   const recalls=(item.recalls||[]).map(recall=>{const label=recall.kind==='tag'?`标签 ${esc(recall.key)}`:`关键词 ${(recall.keywords||[]).map(esc).join('、')}`;return `${label}：${esc(recall.count)} 张${recall.already_counted?'（已由更新的正反馈计入）':''}`;}).join('；');
   return `<li><p>${esc(item.title)||'无标题'} · ${esc(action[item.action]||item.action||'未知')} · ${esc(item.event_time||'无发生时间')}</p><p>身份匹配：${esc(matched[item.match]||'未对上内容池')}</p><p>保留标签：${markedTags(item)}</p><p>标题关键词：${item.keywords?.length?item.keywords.map(esc).join('、'):'无'}</p><p>召回：${recalls||'无'}</p></li>`;
  }).join('');
- return `<h3>200张候选的生成依据</h3>${items?`<ol>${items}</ol>`:'<p>截止时间前没有点开、点赞或收藏。</p>'}<p>标签召回 ${esc(basis.tag_recall_total)} 张。用上的标签：${usedTagSummary(basis)}。标题召回 ${esc(basis.title_recall_total)} 张，随机补齐 ${esc(basis.random_fill_count)} 张。</p><p>候选集 hash：${esc(basis.candidate_set_sha256)}</p>`;
+ const random=basis.random_fill_count?`，随机补齐 ${esc(basis.random_fill_count)} 张`:'';
+ return `<h3>本次 ${esc(count)} 张候选的生成依据</h3>${items?`<ol>${items}</ol>`:'<p>截止时间前没有点开、点赞或收藏。</p>'}<p>标签召回 ${esc(basis.tag_recall_total)} 张。用上的标签：${usedTagSummary(basis)}。标题召回 ${esc(basis.title_recall_total)} 张${random}。上限 ${esc(basis.candidate_ceiling||100)} 张。</p><p>候选集 hash：${esc(basis.candidate_set_sha256)}</p>`;
 }
 
 export function createResearchView({api,getSession,getUser=()=>null,notice,onPreparing}){
@@ -83,7 +93,7 @@ export function createResearchView({api,getSession,getUser=()=>null,notice,onPre
   el('researchPreparation').hidden=!preparation;
   el('researchConfirm').hidden=!preparation||!!pending;
   el('researchConfirm').disabled=busy||!backendReady;
-  el('researchPreparation').innerHTML=preparation?`<h2>开始前确认共同输入</h2><p>共同输入截止时间：<time>${esc(preparation.captured_at)}</time></p>${sharedInput(preparation.public_input)}${candidateBasis(preparation.candidate_basis)}<h3>参与方法（不展示题目对应关系）</h3><p>${(preparation.methods||[]).map(method=>esc(typeof method==='string'?method:method.id||method.name)).join('、')}</p>${preparation.deferred_methods?.length?`<p>本轮暂不参与：${preparation.deferred_methods.map(id=>esc(id==='fixed-retrieval'?'BM25＋BGE（耗时过长，暂缓）':id)).join('、')}。</p>`:''}<h3>本组实际可检索来源</h3>${preparation.unavailable_sources?.length?`<p role="status">本组未使用的已选来源：${preparation.unavailable_sources.map(esc).join("、")}。它们不在本次参评系统共同检索范围内。</p>`:""}<p>${(preparation.sources||[]).map(source=>esc(typeof source==='string'?source:[source.id,source.name].filter(Boolean).join(' · '))).join('、')}</p><details><summary>查看完整来源信息</summary><pre tabindex="0">${json(preparation.sources)}</pre></details><p class="research-policy">确认后冻结这份共同用户输入。各系统另用自己的状态、提示词和工具结果决策，完整调用可在评测结束后下载。过去评分、盲选及评价区事件不进入推荐输入。</p>`:'';
+  el('researchPreparation').innerHTML=preparation?`<h2>开始前确认共同输入</h2><p>共同输入截止时间：<time>${esc(preparation.captured_at)}</time></p>${sharedInput(preparation.public_input,preparation.agent_histories)}${candidateBasis(preparation.candidate_basis)}<h3>参与方法（不展示题目对应关系）</h3><p>${(preparation.methods||[]).map(method=>{const id=typeof method==='string'?method:method.id||method.name;return esc(({mars:'MARS',recagent:'RecAgent',tfidf:'TF-IDF'})[id]||id);}).join('、')}</p>${preparation.deferred_methods?.length?`<p>本轮暂不参与：${preparation.deferred_methods.map(id=>esc(id==='fixed-retrieval'?'BM25＋BGE（耗时过长，暂缓）':id)).join('、')}。</p>`:''}<h3>本组实际可检索来源</h3>${preparation.unavailable_sources?.length?`<p role="status">本组未使用的已选来源：${preparation.unavailable_sources.map(esc).join("、")}。它们不在本次参评系统共同检索范围内。</p>`:""}<p>${(preparation.sources||[]).map(source=>esc(typeof source==='string'?source:[source.id,source.name].filter(Boolean).join(' · '))).join('、')}</p><details><summary>查看完整来源信息</summary><pre tabindex="0">${json(preparation.sources)}</pre></details><p class="research-policy">确认后冻结这份共同用户输入。展开的历史画像是各系统这次实际收到的行为历史。各系统另用自己的状态、提示词和工具结果决策，完整调用可在评测结束后下载。过去评分、盲选及评价区事件不进入推荐输入。</p>`:'';
   if(!question){el('researchContent').innerHTML=study?'<p class="research-finished">已保留本次记录。可在“我的数据”查看本人答案；完成或结束后可查看方法结果与下载原始记录。</p>':'';el('researchChoices').innerHTML='';return;}
   if(blind){
    el('researchContent').innerHTML=`${question.unavailable?'<p role="status">本题有一方未完整交付，保留为无法判断。</p>':''}<div class="research-lists"><section><h2>推荐 A</h2>${question.A.map(preview).join('')}</section><section><h2>推荐 B</h2>${question.B.map(preview).join('')}</section></div>`;

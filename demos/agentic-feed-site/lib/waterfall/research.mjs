@@ -1,7 +1,7 @@
 import {check,exact,hash,id,comparisonAssignment,collectionProfile} from './core.mjs';
 import {createHash} from 'node:crypto';
-import {researchPublicInput} from './research-input.mjs';
-import {RESEARCH_METHODS as METHODS,validResearchMethods,sameResearchMethods} from './research-methods.mjs';
+import {researchPublicInput,visibleAgentHistories} from './research-input.mjs';
+import {RESEARCH_METHODS as METHODS,validResearchMethods,sameResearchMethods,validResearchCandidateIds} from './research-methods.mjs';
 import {attachCovers} from './cover-image.mjs';
 
 const itemFields=['id','title','summary','source','modality','url','image_url','duration','published_at','content_hash'];
@@ -185,12 +185,14 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   let preview=null;
   if(ready&&typeof backend?.previewCandidates==='function'){
    let raw;try{raw=await backend.previewCandidates({user_id:user.id,context_hash,public_input:shared.public_input});}catch{check(false,'候选依据暂时无法生成，请稍后重试',503);}
-   check(raw&&Array.isArray(raw.candidate_ids)&&raw.candidate_ids.length===200&&new Set(raw.candidate_ids).size===200&&raw.candidate_ids.every(id=>typeof id==='string'&&id)&&/^[a-f0-9]{64}$/i.test(raw.candidate_set_sha256)&&raw.basis?.candidate_set_sha256===raw.candidate_set_sha256&&!JSON.stringify(raw.basis).includes('"candidate_ids"'),'候选依据无效',502);
+   check(raw&&validResearchCandidateIds(raw.candidate_ids)&&/^[a-f0-9]{64}$/i.test(raw.candidate_set_sha256)&&raw.basis?.candidate_set_sha256===raw.candidate_set_sha256&&!JSON.stringify(raw.basis).includes('"candidate_ids"'),'候选依据无效',502);
    preview=raw;
   }
   const previous=store.rows.findLast(row=>row.kind==='research_preparation'&&row.session_id===session.session_id&&row.mode===input.mode&&row.fingerprint===shared.fingerprint&&row.backend_ready===ready&&(preview?row.candidate_set_sha256===preview.candidate_set_sha256:!row.candidate_set_sha256)&&!store.rows.some(job=>job.kind==='research_job'&&job.preparation_id===row.id));
   const preparation=previous||await store.record('research_preparation',session.session_id,{track:'evaluation',user_id:user.id,mode:input.mode,captured_at:shared.snapshot.captured_at,context_hash,backend_ready:ready,methods:info?.methods||[],deferred_methods:info?.methods?METHODS.filter(id=>!info.methods.includes(id)):[],sources:shared.sources,backend_info:info,...shared,...(preview?{candidate_ids:preview.candidate_ids,candidate_set_sha256:preview.candidate_set_sha256,candidate_basis:preview.basis}:{})});
-  const visible=Object.fromEntries(['id','mode','captured_at','context_hash','public_input','methods','deferred_methods','sources','unavailable_sources','backend_ready','collection_subset','candidate_basis'].map(key=>[key,preparation[key]]));send(previous?200:201,{preparation:visible});return true;
+  const visible=Object.fromEntries(['id','mode','captured_at','context_hash','public_input','methods','deferred_methods','sources','unavailable_sources','backend_ready','collection_subset','candidate_basis'].map(key=>[key,preparation[key]]));
+  visible.agent_histories=visibleAgentHistories(preparation.public_input,{behaviorIds:(preparation.snapshot?.behavior||[]).map(row=>row.id),sessionId:session.session_id,capturedAt:preparation.captured_at,methods:preparation.methods});
+  send(previous?200:201,{preparation:visible});return true;
  }
  if(req.method==='POST'&&path==='/api/research/curate'){
   exact(input,['sessionId','studyId','disposition']);check(['keep','exclude','pending'].includes(input.disposition),'数据保留状态无效');

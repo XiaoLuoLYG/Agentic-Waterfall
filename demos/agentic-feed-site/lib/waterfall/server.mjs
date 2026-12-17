@@ -11,9 +11,11 @@ import { AccountStore, settingsPatch } from './accounts.mjs';
 import { buildEpisode } from './research-episode.mjs';
 import { DEFAULT_SOURCE_CONFIG_PATH, loadSourceConfig, sourceCatalog, nextSourcePage } from './sources.mjs';
 import { requestBrowserSource, pendingBrowserSources, completeBrowserSource, pendingRelaySources, completeRelaySource } from './browser-source.mjs';
-import { executeUnifiedPolicy } from './unified-demo.mjs';
+import { DISCOVERY_MIN_SLATE, executeUnifiedPolicy, mixSourceRuns } from './unified-demo.mjs';
 import { lookupDemoHistory, demoInput } from './unified-input.mjs';
 import {handleResearch,assertResearchExportable,researchExportRows,researchStopped,researchReleaseRows,readResearchArtifact} from './research.mjs';
+import {researchPublicInput} from './research-input.mjs';
+import {ONLINE_METHODS} from './research-methods.mjs';
 import {buildDataset} from './dataset-format.mjs';
 import datasetFormatPin from '../../.openai/dataset-format.json' with {type:'json'};
 import {SOURCE_SHA256} from './waterfall-version.mjs';
@@ -135,7 +137,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
   }
   async function body(req) {
     check((req.headers['content-type'] || '').startsWith('application/json'), '需要 application/json', 415);
-    let size = 0; const chunks = []; const limit = req.url.split('?')[0] === '/api/state' ? 2_097_152 : 32_768;
+    let size = 0; const chunks = []; const path = req.url.split('?')[0]; const limit = path === '/api/state' ? 2_097_152 : path === '/api/run' || path === '/api/interaction' ? 131_072 : 32_768;
     for await (const chunk of req) { size += chunk.length; check(size <= limit, '请求内容过大', 413); chunks.push(chunk); }
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { check(false, 'JSON 格式不正确'); }
   }
@@ -179,7 +181,9 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
       }
       const eventInput=user&&req.method==='POST'&&path==='/api/event'?await body(req):null;
       const runInput=user&&req.method==='POST'&&path==='/api/run'?await body(req):null;
-      if(user){if(eventInput)await store.loadEvent(user.id,eventInput);else if(path.startsWith('/api/dataset/')||path==='/api/export'&&['dataset','release'].includes(url.searchParams.get('format')))await store.loadDataset(user.id,url.searchParams.get('sessionId'),{full:path==='/api/export',retry:path==='/api/dataset/retry'});else await store.load(user.id,{compact:!path.startsWith('/api/research/')&&!['/api/export','/api/trace','/api/analysis','/api/model-calls','/api/compare'].includes(path)&&!runInput?.frozenSnapshotId});}
+      const researchRequest=path.startsWith('/api/research/');
+      const requestStore=researchRequest?new CloudStore(db):store;
+      if(user){if(eventInput)await store.loadEvent(user.id,eventInput);else if(path.startsWith('/api/dataset/')||path==='/api/export'&&['dataset','release'].includes(url.searchParams.get('format')))await store.loadDataset(user.id,url.searchParams.get('sessionId'),{full:path==='/api/export',retry:path==='/api/dataset/retry'});else if(researchRequest)await requestStore.load(user.id);else await store.load(user.id,{compact:!['/api/export','/api/trace','/api/analysis','/api/model-calls','/api/compare'].includes(path)&&!runInput?.frozenSnapshotId});}
       if (req.method === 'GET' && path === '/api/me') return send(res, 200, await authInfo(user));
       if (req.method === 'POST' && path === '/api/identity') {
         const result = await accounts.selectIdentity(await body(req));
@@ -200,17 +204,19 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         if(req.method==='GET'&&path==='/api/dataset/status')return send(res,200,datasetStatus(store,datasetArchive,sessionId,{storage:datasetStorage}));
         if(req.method==='POST'&&path==='/api/dataset/retry'){await retryDatasetArchives(store,datasetArchive,sessionId);return send(res,200,datasetStatus(store,datasetArchive,sessionId,{storage:datasetStorage}));}
       }
-      const guarded=['/api/run','/api/compare','/api/blind/round','/api/blind/simulate','/api/blind/present','/api/evaluate','/api/agent-step','/api/research/start','/api/research/prepare','/api/research/stop','/api/research/answer','/api/research/simulate','/api/collection-profile','/api/state','/api/settings','/api/session'];
-      if(req.method==='POST' && guarded.includes(path)) {
-        const lock=await db.prepare("INSERT INTO active_operations (user_id,owner,kind,expires_at) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET owner=excluded.owner,kind=excluded.kind,expires_at=excluded.expires_at WHERE active_operations.expires_at<? RETURNING owner").bind(user.id,id(),path,Date.now()+300000,Date.now()).first();
+      const feedGuarded=['/api/run','/api/compare','/api/blind/round','/api/blind/simulate','/api/blind/present','/api/evaluate','/api/agent-step','/api/collection-profile','/api/state','/api/settings','/api/session'];
+      const researchGuarded=['/api/research/start','/api/research/prepare','/api/research/stop','/api/research/answer','/api/research/simulate'];
+      if(req.method==='POST' && (feedGuarded.includes(path)||researchGuarded.includes(path))) {
+        const lane=researchGuarded.includes(path)?'research':'feed';
+        const lock=await db.prepare("INSERT INTO active_operations (user_id,lane,owner,kind,expires_at) VALUES (?,?,?,?,?) ON CONFLICT(user_id,lane) DO UPDATE SET owner=excluded.owner,kind=excluded.kind,expires_at=excluded.expires_at WHERE active_operations.expires_at<? RETURNING owner").bind(user.id,lane,id(),path,Date.now()+300000,Date.now()).first();
         check(lock,'已有操作正在进行，请稍后再试',409);lockUser=user.id;lockOwner=lock.owner;
         if(['/api/blind/present','/api/evaluate','/api/blind/simulate'].includes(path))await store.load(user.id,{compact:true});
-        if(path.startsWith('/api/research/'))await store.load(user.id);
+        if(researchRequest)await requestStore.load(user.id);
       }
-      if(req.method==='GET' && path==='/api/export'&&url.searchParams.has('sessionId')&&url.searchParams.get('format')!=='release') { assertResearchExportable(store,url.searchParams.get('sessionId'));const active=await db.prepare('SELECT kind FROM active_operations WHERE user_id=? AND expires_at>?').bind(user.id,Date.now()).first();check(!active || (!active.kind.startsWith('/api/blind/')&&active.kind!=='/api/research/start'),'盲选准备中，请稍后导出',409); }
-      if(path.startsWith('/api/research/')) {
-        const handled=await handleResearch({req,url,store,user,send:(status,value,type,headers={})=>{for(const [key,entry]of Object.entries(headers))res.setHeader(key,entry);send(res,status,value,type);},body,config,backend:researchBackend,archive:researchArchive,storage:researchStorage,
-          snapshot:sessionId=>{const value=inputSnapshot(store,sessionId,'',user.settings,availableSources(user),[],[]);if(store.rows.some(row=>row.kind==='input'&&row.session_id===sessionId&&row.synthetic===true&&row.data_origin==='test_only'))value.qa_environment={data_origin:'test_only',normal_feed_mode:mode};return value;}});
+      if(req.method==='GET' && path==='/api/export'&&url.searchParams.has('sessionId')&&url.searchParams.get('format')!=='release') { assertResearchExportable(store,url.searchParams.get('sessionId'));const active=await db.prepare("SELECT kind FROM active_operations WHERE user_id=? AND expires_at>? AND (kind LIKE '/api/blind/%' OR kind='/api/research/start')").bind(user.id,Date.now()).first();check(!active,'盲选准备中，请稍后导出',409); }
+      if(researchRequest) {
+        const handled=await handleResearch({req,url,store:requestStore,user,send:(status,value,type,headers={})=>{for(const [key,entry]of Object.entries(headers))res.setHeader(key,entry);send(res,status,value,type);},body,config,backend:researchBackend,archive:researchArchive,storage:researchStorage,
+          snapshot:sessionId=>{const value=inputSnapshot(requestStore,sessionId,'',user.settings,availableSources(user),[],[]);if(requestStore.rows.some(row=>row.kind==='input'&&row.session_id===sessionId&&row.synthetic===true&&row.data_origin==='test_only'))value.qa_environment={data_origin:'test_only',normal_feed_mode:mode};return value;}});
         if(handled)return;
       }
       if (req.method === 'POST' && path === '/api/generate-profile') {
@@ -256,7 +262,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         return send(res, 201, { saved: true });
       }
       if (req.method === 'POST' && path === '/api/interaction') {
-        const input = await body(req); exact(input, ['sessionId', 'type', 'eventTime', 'text', 'scrollY', 'referenceId', 'delivery', 'addedIds', 'removedIds', 'visibleIds', 'pendingIds', 'visibleCards', 'pendingCards']); ownSession(input.sessionId, user);
+        const input = await body(req); exact(input, ['sessionId', 'type', 'eventTime', 'text', 'scrollY', 'referenceId', 'delivery', 'addedIds', 'removedIds', 'visibleIds', 'pendingIds']); ownSession(input.sessionId, user);
         check(['enter', 'scroll', 'command', 'response', 'feed_update','feed_reset'].includes(input.type), '操作类型无效');
         check(typeof input.eventTime === 'string' && Number.isFinite(Date.parse(input.eventTime)) && Math.abs(Date.now() - Date.parse(input.eventTime)) < 86400000, '事件时间无效');
         if (input.type === 'scroll') check(Number.isFinite(input.scrollY) && input.scrollY >= 0 && input.scrollY <= 100000000, '滚动位置无效');
@@ -272,10 +278,8 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
           const known = new Set(store.rows.filter(r => r.kind === 'run' && r.session_id === input.sessionId).flatMap(r => r.result.slate.map(item => item.id)));
           for (const key of ['addedIds','removedIds','visibleIds','pendingIds']) check(Array.isArray(input[key]) && input[key].length <= 300 && input[key].every(id => typeof id === 'string' && known.has(id)) && new Set(input[key]).size === input[key].length, '信息流内容引用无效');
           check(input.addedIds.every(id => run.result.slate.some(item => item.id === id)), '新增内容不属于本轮');
-          for (const key of ['visibleCards','pendingCards']) { check(Array.isArray(input[key]) && input[key].length <= 300, '队列格式无效'); for (const ref of input[key]) { exact(ref, ['referenceId','contentId','position']); identifyReference({ ...ref, sessionId:input.sessionId, track:'feed' }); } }
-
         }
-        const row = await store.record(input.type, input.sessionId, { track: input.type==='feed_reset'?'interface':'feed', event_time: input.eventTime, ...(text ? { text } : {}), ...(input.type === 'scroll' ? { scroll_y: input.scrollY } : {}), ...(['response','feed_update'].includes(input.type) ? { reference_id: input.referenceId } : {}), ...(input.type === 'feed_update' ? { delivery:input.delivery, added_ids:input.addedIds, removed_ids:input.removedIds, visible_ids:input.visibleIds, pending_ids:input.pendingIds, visible_cards:input.visibleCards, pending_cards:input.pendingCards } : {}), ...(input.type==='feed_reset'?{removed_ids:input.removedIds||[]}:{}), ...(user.type === 'agent' ? { simulated: true } : {}) });
+        const row = await store.record(input.type, input.sessionId, { track: input.type==='feed_reset'?'interface':'feed', event_time: input.eventTime, ...(text ? { text } : {}), ...(input.type === 'scroll' ? { scroll_y: input.scrollY } : {}), ...(['response','feed_update'].includes(input.type) ? { reference_id: input.referenceId } : {}), ...(input.type === 'feed_update' ? { delivery:input.delivery, added_ids:input.addedIds, removed_ids:input.removedIds, visible_ids:input.visibleIds, pending_ids:input.pendingIds } : {}), ...(input.type==='feed_reset'?{removed_ids:input.removedIds||[]}:{}), ...(user.type === 'agent' ? { simulated: true } : {}) });
         return send(res, 201, { id: row.id });
       }
       if (req.method === 'GET' && path === '/api/session') { const sessionId = url.searchParams.get('id'); ownSession(sessionId, user); return send(res, 200, await withCovers(stateInfo(sessionId))); }
@@ -452,7 +456,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
       }
       if (req.method === 'POST' && ['/api/run', '/api/compare'].includes(path)) {
         check(!sampleMode||path==='/api/run','样例模式仅支持浏览演示',503);
-        const input = runInput || await body(req); exact(input, ['sessionId', 'command', 'commandId', 'trigger', 'frozenSnapshotId', 'pending', 'renderedIds', 'feedbackBefore']);
+        const input = runInput || await body(req); exact(input, ['sessionId', 'command', 'commandId', 'trigger', 'frozenSnapshotId', 'pending', 'renderedIds', 'feedbackBefore', 'discoveryMethod']);
         ownSession(input.sessionId, user); check(!busy.has(input.sessionId), '已有一轮正在运行', 409);
         check(collectionProfile(store,input.sessionId).subset!=='behavior_ambiguity'||!input.command?.trim(),'行为歧义场景不能使用用户指令');
         const requestSources=sourceConfig?{...sourceConfig,browserAcquire:action=>requestBrowserSource(db,user.id,input.sessionId,action,config?.signal),onCapture:capture=>captureDataset(store,datasetArchive,input.sessionId,{...capture,input_snapshot_id:snapshot.id})}:null;
@@ -470,10 +474,19 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         check(Array.isArray(renderedIds) && renderedIds.length <= 300 && renderedIds.every(value => typeof value === 'string' && value.length > 0 && value.length <= 100) && new Set(renderedIds).size === renderedIds.length, '已展示内容列表无效');
         if (input.commandId !== undefined) check(path === '/api/run' && store.rows.some(r => r.id === input.commandId && r.session_id === input.sessionId && r.kind === 'command' && r.text === input.command), '指令引用无效');
         if (input.trigger !== undefined) check(['command', 'feedback', 'prefetch', 'agent'].includes(input.trigger), '触发原因无效');
+        if (input.discoveryMethod !== undefined) check(path === '/api/run' && ['simple', ...ONLINE_METHODS].includes(input.discoveryMethod), path === '/api/run' ? '推荐方法无效' : '对比运行不接受推荐方法');
+        const discoveryMethod = input.discoveryMethod && input.discoveryMethod !== 'simple' ? input.discoveryMethod : 'simple';
         const feedbackBefore = input.feedbackBefore;
         if (feedbackBefore !== undefined) check(input.trigger === 'feedback' && typeof feedbackBefore === 'string' && Number.isFinite(Date.parse(feedbackBefore)), '反馈截止时间无效');
-        const snapshot = inputSnapshot(store, input.sessionId, input.command, user.settings, availableSources(user), pending, renderedIds, input.trigger === 'feedback' ? feedbackBefore ?? null : null);
+        let command=typeof input.command==='string'?input.command:'';
+        let restoredCommandId;
+        if(!sampleMode&&discoveryMethod==='simple'&&input.trigger==='prefetch'&&!command.trim()){
+         const last=store.rows.findLast(row=>row.session_id===input.sessionId&&row.kind==='command'&&typeof row.text==='string'&&row.text.trim());
+         if(last){command=last.text;restoredCommandId=last.id;}
+        }
+        const snapshot = inputSnapshot(store, input.sessionId, command, user.settings, availableSources(user), pending, renderedIds, input.trigger === 'feedback' ? feedbackBefore ?? null : null);
         if (input.commandId) snapshot.command_event_id = input.commandId;
+        else if (restoredCommandId) snapshot.command_event_id = restoredCommandId;
         if (input.trigger) snapshot.trigger = input.trigger;
         if (feedbackBefore) snapshot.feedback_before = feedbackBefore;
         const frozen = frozenSnapshot(input.sessionId, input.frozenSnapshotId);
@@ -486,17 +499,51 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
               // shortcut: cycle through 50 Bilibili pages per query; use provider cursors if the source supports them.
               const key = JSON.stringify([input.sessionId,action.source,action.mode,action.query]); const page = retrievalPages.get(key) || nextSourcePage(store.rows,input.sessionId,action); retrievalPages.set(key, page % 50 + 1); return page; };
             const onTrace=async trace=>await store.record('decision_trace',input.sessionId,{track:'feed',input_snapshot_id:snapshot.id,trace});
+            const runMode=sampleMode?'sample':discoveryMethod==='waterfall'?'llm':'rules';
             const early=[];
             const onAction=(receipt,content)=>{
               if(receipt.kind!=='recommend'||receipt.status!=='success'||!content.pending_acquisitions||!content.slate.length)return;
-              early.push((async()=>{const partial={policy_id:'joint-v1',mode:'llm',input_snapshot:snapshot,state_after:null,content_snapshot:{id:id(),hash:hash(content.items),items:content.items},slate:content.slate,reason:'',response:'',trace:[],partial:true,delivery:receipt.result.delivery};const row=await store.recordIfCurrent('run',input.sessionId,{track:'feed',result:partial,event_time:new Date().toISOString()},inputRow.sequence,lockOwner);if(!row)return;const view=publicRun(row);view.slate=await attachCovers(view.slate||[]);await runProgress({phase:'retrieving',label:'正在继续寻找内容',early_run:view});})().catch(error=>({error})));
+              early.push((async()=>{const partial={policy_id:'joint-v1',mode:runMode,input_snapshot:snapshot,state_after:null,content_snapshot:{id:id(),hash:hash(content.items),items:content.items},slate:content.slate,reason:'',response:'',trace:[],partial:true,delivery:receipt.result.delivery};const row=await store.recordIfCurrent('run',input.sessionId,{track:'feed',result:partial,event_time:new Date().toISOString()},inputRow.sequence,lockOwner);if(!row)return;const view=publicRun(row);view.slate=await attachCovers(view.slate||[]);await runProgress({phase:'retrieving',label:'正在继续寻找内容',early_run:view});})().catch(error=>({error})));
             };
             const lookupHistory=args=>lookupDemoHistory(store,input.sessionId,snapshot.captured_at,args,snapshot.feedback_before||null);
-            const result=config||sampleMode?await executeUnifiedPolicy(snapshot,config,requestSources,{userId:user.id,sessionId:input.sessionId,sampleMode,frozen,nextPage,onTrace,onAction,lookupHistory,discoveryPool,mixSources:true}):await executePolicy(snapshot,'joint-v1',config,frozen,requestSources,runProgress,onTrace,nextPage);
+            const methodNames={waterfall:'Waterfall',clawrec:'ClawRec',i2agent:'i2Agent','generic-agent':'generic-agent',mars:'MARS',recagent:'RecAgent',tfidf:'TF-IDF'};
+            let result;
+            if(!sampleMode&&discoveryMethod!=='simple'){
+              check(researchBackend,'这个方法需要研究计算服务',503);
+              const info=await researchBackend.info();
+              check(info?.ready&&Array.isArray(info.methods)&&info.methods.includes(discoveryMethod),'这个方法暂时不可用',503);
+              const settings=user.settings||{sources:[],contentTypes:['text','video','image']};
+              const sources=(info.sources||[]).filter(source=>(!settings.sources?.length||settings.sources.includes(source.id))&&(source.modalities||[]).some(type=>(settings.contentTypes||[]).includes(type))).map(source=>({...source,modalities:source.modalities.filter(type=>(settings.contentTypes||[]).includes(type))})).filter(source=>source.modalities.length);
+              check(sources.length,'没有可用于这个方法的内容来源',409);
+              const ownerSessions=new Set(store.rows.filter(row=>row.kind==='session'&&row.user_id===user.id).map(row=>row.session_id));
+              const history=store.rows.filter(row=>ownerSessions.has(row.session_id)&&row.track==='feed'&&['command','feedback','exposure','open','return'].includes(row.kind));
+              const publicInput=researchPublicInput(snapshot,history,user.id);
+              const researchSnapshot={...snapshot,state:{version:1,...publicInput.provided_profile,memory:'',context:''},candidate_pool:[],previous_slate_ids:[],available_sources:sources};
+              delete researchSnapshot.hash;
+              await runProgress({phase:'planning',label:`正在用 ${methodNames[discoveryMethod]||discoveryMethod} 从共同候选里准备内容`,sources:[],early_run:null});
+              const sessionRow=store.session(input.sessionId);
+              const discoveryWaitMs=600000,discoveryWriteMs=60000;
+              const extended=await db.prepare('UPDATE active_operations SET expires_at=? WHERE user_id=? AND owner=? AND lane=? RETURNING owner').bind(Date.now()+discoveryWaitMs+discoveryWriteMs,user.id,lockOwner,'feed').first();
+              check(extended,'这轮结果没能写入',409);
+              let found;try{found=await researchBackend.discover({user_id:user.id,session_id:input.sessionId,method_id:discoveryMethod,snapshot:researchSnapshot,history,data_origin:sessionRow.record_kind==='human'?'human':'synthetic',context_hash:hash(publicInput),excluded_ids:renderedIds,slate_limit:15});}catch(error){check(false,error.status===503?'这个方法暂时连不上，请稍后重试':'这个方法这次没有完成推荐',error.status||502);}
+              if(found.status==='not_applicable')check(false,found.error==='i2agent_requires_two_real_chosen_history_items'?'这个方法至少需要两条喜欢、收藏、评论或打开过的内容':'这个方法现在还不能根据当前浏览记录推荐',409);
+              check(found.status==='submitted',found.error||'这个方法这次没有完成推荐',502);
+              const slate=mixSourceRuns((found.slate||[]).filter(item=>item&&typeof item.id==='string'&&typeof item.title==='string'&&typeof item.url==='string'));
+              const name=methodNames[discoveryMethod]||discoveryMethod;
+              result={policy_id:discoveryMethod,policy_version:'discovery-method-v1',prompt_version:'discovery-method-v1',mode:'method',model:info.model||null,method_id:discoveryMethod,input_snapshot:snapshot,state_before_version:snapshot.state.version,state_after:snapshot.state,content_snapshot:{id:id(),hash:hash(slate),items:slate},slate,reason:'',response:slate.length?'':`${name} 暂时没有更多没看过的内容`,exhausted:!slate.length,trace:[],duration_ms:0};
+            }else result=await executeUnifiedPolicy(snapshot,config,requestSources,{userId:user.id,sessionId:input.sessionId,sampleMode,discoveryMethod,frozen,nextPage,onTrace,onAction,lookupHistory,discoveryPool,mixSources:true,...(sampleMode||discoveryMethod!=='waterfall'?{}:{minSlate:DISCOVERY_MIN_SLATE})});
             const earlyResults=await Promise.all(early);if(earlyResults.some(result=>result?.error))throw earlyResults.find(result=>result?.error).error;
             check(!config?.signal?.aborted,'请求已取消',499);
-            const run = config||sampleMode?await store.recordIfCurrent('run',input.sessionId,{track:'feed',result,event_time:new Date().toISOString()},inputRow.sequence,lockOwner):await store.record('run',input.sessionId,{track:'feed',result,event_time:new Date().toISOString()});
-            check(run,'已收到新的反馈，正在更新推荐',409);
+            const runBlocked=async()=>{
+              const cleared=await db.prepare("SELECT 1 AS hit FROM events WHERE user_id=? AND session_id=? AND sequence>? AND kind='feed_reset'").bind(user.id,input.sessionId,inputRow.sequence).first();
+              if(cleared)return 'reset';
+              if(lockOwner&&!await db.prepare('SELECT 1 AS hit FROM active_operations WHERE user_id=? AND owner=?').bind(user.id,lockOwner).first())return 'lock';
+              return null;
+            };
+            const rejectRun=reason=>{if(reason==='lock')check(false,'这轮结果没能写入',409);if(reason==='reset')check(false,'已收到新的反馈，正在更新推荐',409);};
+            rejectRun(await runBlocked());
+            const run = await store.recordIfCurrent('run',input.sessionId,{track:'feed',result,event_time:new Date().toISOString()},inputRow.sequence,lockOwner);
+            if(!run)rejectRun(await runBlocked()||'reset');
             if (result.state_after.version !== snapshot.state.version) await store.recordIfCurrent('state',input.sessionId,{state:result.state_after,reason:'controller',run_id:run.id},inputRow.sequence,lockOwner);
             await runProgress({phase:'complete',label:'推荐已更新',early_run:null});
             const view=publicRun(run);view.slate=await attachCovers(view.slate||[]);return send(res, 200, { run: view, state: store.state(input.sessionId) });
@@ -504,7 +551,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
           const results = {};
           // Both policies receive the exact same immutable input. Their state proposals are never committed.
           for (const policy of ['joint-v1', 'command-v1']) {
-            results[policy] = policy==='joint-v1'&&config?await executeUnifiedPolicy(structuredClone(snapshot),config,requestSources,{userId:user.id,sessionId:input.sessionId,frozen}):await executePolicy(structuredClone(snapshot), policy, config, frozen, requestSources, step => recordProgress(input.sessionId, { ...step, label: `${Object.keys(results).length + 1}/2 · ${step.label}` }));
+            results[policy] = policy==='joint-v1'&&config?await executeUnifiedPolicy(structuredClone(snapshot),config,requestSources,{userId:user.id,sessionId:input.sessionId,frozen,discoveryMethod:'waterfall'}):await executePolicy(structuredClone(snapshot), policy, config, frozen, requestSources, step => recordProgress(input.sessionId, { ...step, label: `${Object.keys(results).length + 1}/2 · ${step.label}` }));
             completedPolicies[policy] = results[policy];
           }
           const comparison = await store.record('comparison', input.sessionId, { track: 'blind', input_snapshot: snapshot, ...comparisonAssignment(), frozen: Boolean(frozen), results });

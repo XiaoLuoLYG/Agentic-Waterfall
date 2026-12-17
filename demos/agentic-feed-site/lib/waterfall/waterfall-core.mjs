@@ -7,7 +7,7 @@ export const VARIANTS=['full','no_expression','no_behavior','fixed_workflow','no
 const clone=x=>structuredClone(x);
 const check=(value,message)=>{if(!value)throw new Error(message);};
 const rankingError=(message,details)=>{throw Object.assign(new Error(message),{details});};
-const recoverableRankingFailure=r=>r.status==='failed'&&r.kind==='recommend'&&['invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_many_recommendations','invalid_delivery'].includes(r.error);
+const recoverableRankingFailure=r=>r.status==='failed'&&r.kind==='recommend'&&['invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_few_recommendations','too_many_recommendations','invalid_delivery'].includes(r.error);
 const pick=(obj,fields)=>Object.fromEntries(fields.filter(k=>obj[k]!==undefined).map(k=>[k,clone(obj[k])]));
 const itemFields=['id','title','text','abstract','category','tags','source_id','content_type','url','published_at','available_at','content_hash','duration_ms','retrieval_score','retrieval_backend','retrieval_query','retrieval_rank'];
 const publicItem=item=>{check(item&&typeof item.id==='string','item_id_required'); return pick(item,itemFields);};
@@ -108,6 +108,7 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
   const p={mode:'acquire',top_k:5,require_full_ranking:false,max_model_calls:3,max_tool_calls:10,max_acquired_items:100,max_output_tokens:4096,...input.protocol};
   check(['acquire','fixed_candidates'].includes(p.mode),'invalid_mode');
   for(const key of ['top_k','max_model_calls','max_tool_calls','max_acquired_items','max_output_tokens'])check(Number.isInteger(p[key])&&p[key]>=0,`invalid_${key}`);
+  if(p.min_slate!==undefined)check(Number.isInteger(p.min_slate)&&p.min_slate>=1&&p.min_slate<=p.top_k,'invalid_min_slate');
   const catalog=(input.catalog||[]).filter(x=>visible(x,o.observed_at)).map(publicItem);
   const pool=new Map(o.environment.candidate_pool.map(x=>[x.id,x]));
   check(pool.size===o.environment.candidate_pool.length,'duplicate_candidate_ids');
@@ -134,7 +135,7 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
       if(copy.result?.items){copy.result.item_ids=copy.result.items.map(x=>x.id);delete copy.result.items;}
       return copy;
     });
-    return {...clone(o),user_state:clone(o.user_state),environment:{...clone(o.environment),candidate_pool:[...pool.values()].map((item,index)=>({...clone(item),candidate_index:index+1})),tool_results:toolResults,pending_acquisitions:[...pendingAcquisitions.values()].map(clone),budget:{max_tool_calls:p.max_tool_calls,remaining_tool_calls:remainingToolCalls(),max_acquired_items:p.max_acquired_items,remaining_acquired_items:p.max_acquired_items-acquired.size},recommendation_constraints:{mode:p.mode,top_k:p.top_k,require_full_ranking:p.require_full_ranking,candidate_count:pool.size,candidate_index_range:[1,pool.size],allowed_candidate_indices:Array.from({length:pool.size},(_,index)=>index+1),acquire_enabled:variant!=='no_acquire'&&(p.mode!=='fixed_candidates'||!!acquire),state_update_enabled:variant!=='frozen_state',history_lookup_enabled:!!lookupHistory}}};
+    return {...clone(o),user_state:clone(o.user_state),environment:{...clone(o.environment),candidate_pool:[...pool.values()].map((item,index)=>({...clone(item),candidate_index:index+1})),tool_results:toolResults,pending_acquisitions:[...pendingAcquisitions.values()].map(clone),budget:{max_tool_calls:p.max_tool_calls,remaining_tool_calls:remainingToolCalls(),max_acquired_items:p.max_acquired_items,remaining_acquired_items:p.max_acquired_items-acquired.size},recommendation_constraints:{mode:p.mode,top_k:p.top_k,require_full_ranking:p.require_full_ranking,candidate_count:pool.size,candidate_index_range:[1,pool.size],allowed_candidate_indices:Array.from({length:pool.size},(_,index)=>index+1),acquire_enabled:variant!=='no_acquire'&&(p.mode!=='fixed_candidates'||!!acquire),state_update_enabled:variant!=='frozen_state',history_lookup_enabled:!!lookupHistory,...(Number.isInteger(p.min_slate)&&p.min_slate>0&&!p.require_full_ranking?{min_slate:p.min_slate}:{})}}};
   }
   function validateAcquire(a){
     check(Number.isInteger(a.limit)&&a.limit>0,'invalid_acquire_limit');
@@ -169,7 +170,9 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
   function validateRecommendation(a){
       let ids=a.ordered_item_ids;
       const candidateIds=[...pool.keys()],indexById=new Map(candidateIds.map((id,index)=>[id,index+1]));
-      const bounds={candidate_count:pool.size,candidate_index_range:[1,pool.size],required_count:p.require_full_ranking?fixedIds.size:null,max_count:p.require_full_ranking?fixedIds.size:p.top_k};
+      const floor=!p.require_full_ranking&&Number.isInteger(p.min_slate)&&p.min_slate>0?p.min_slate:null;
+      const minimum=floor&&pool.size<floor&&remainingToolCalls()===0?pool.size:floor;
+      const bounds={candidate_count:pool.size,candidate_index_range:[1,pool.size],required_count:p.require_full_ranking?fixedIds.size:null,max_count:p.require_full_ranking?fixedIds.size:p.top_k,...(minimum?{min_count:minimum}:{})};
       if(!ids&&Array.isArray(a.ordered_candidate_indices)){
         const indices=a.ordered_candidate_indices;
         const byIndex=new Map(candidateIds.map((id,index)=>[index+1,id]));
@@ -201,6 +204,7 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
       if(details.unknown_item_ids.length)rankingError('unacquired_recommendation',details);
       if(p.require_full_ranking){if(ids.length!==fixedIds.size||!ids.every(id=>fixedIds.has(id)))rankingError('incomplete_ranking',details);}
       else if(ids.length>p.top_k)rankingError('too_many_recommendations',details);
+      else if(minimum&&ids.length<minimum)rankingError('too_few_recommendations',{...details,message:minimum<floor?`Only ${pool.size} candidates are available and no tool calls remain. Recommend every available candidate.`:`Deliver at least ${floor} items and at most ${p.top_k}. Acquire more candidates when the pool is smaller.`});
       if(!['append','replace_pending'].includes(a.delivery))rankingError('invalid_delivery',{...details,allowed_deliveries:['append','replace_pending']});
   }
   function validateDecision(decision){
@@ -215,6 +219,10 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
       else if(action?.kind==='recommend'){
         if(!waitsForAcquire(action.depends_on))validateRecommendation(action.arguments);
         else if(!['append','replace_pending'].includes(action.arguments.delivery))rankingError('invalid_delivery',{allowed_deliveries:['append','replace_pending']});
+      }
+      else if(action?.kind==='idle'&&['keep','end_task'].includes(action.arguments?.mode)){
+        const required=!p.require_full_ranking&&Number.isInteger(p.min_slate)&&p.min_slate>0?(pool.size<p.min_slate&&remainingToolCalls()===0?pool.size:p.min_slate):0;
+        if(required>0&&ranking.length<required&&!actions.some(item=>item?.kind==='recommend'&&!actionHashes.has(item.action_id)))rankingError('slate_required',{min_count:required,received_count:ranking.length,message:`Recommend ${required} candidates already in the pool before ending. A missing close match is not a reason to submit an empty slate.`});
       }
       else if(action?.kind==='update_state'){
         if(!Array.isArray(action.arguments.edits)||action.arguments.edits.some(edit=>!edit||!['upsert','set_status'].includes(edit.op)))
@@ -446,9 +454,10 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
   const messagesFor=(observation,context,extra='')=>{
     const {view,longHistory,stateUpdated}=presentObservation(observation);
     const rc=observation.environment.recommendation_constraints;
+    const available=observation.environment.candidate_pool.length,toolsLeft=observation.environment.budget?.remaining_tool_calls??0,rankAvailable=!!rc.min_slate&&available<rc.min_slate&&toolsLeft===0;
     const useScores=(rc.mode==='fixed_candidates'&&rc.require_full_ranking&&observation.environment.candidate_pool.length>50)||taskInstructions?.recommendation?.order_field==='candidate_scores';
     const twoStep=useScores&&longHistory&&!stateUpdated?' First call update_state ONLY (with status="active", without recommend in the same call) to synthesize the user’s primary and secondary preference themes from the full history; then in the next call score every candidate in candidate_scores.':'';
-    return [{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation:view,context:{...context,...(taskInstructions?{task_instructions:taskInstructions}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:observation.environment.candidate_pool.length,recommendation_contract:useScores?{order_field:'candidate_scores',count:observation.environment.candidate_pool.length,delivery:['replace_pending','append'],instruction:'Return candidate_scores as compact [candidate_index, score] integer pairs in sequential order [[1,s1],[2,s2],...,[N,sN]] (score 0-100: 80-100 strong match, 40-79 moderate, 0-39 weak; spread apart to avoid ties; no reason strings). Supply delivery explicitly. The runtime deterministically sorts by descending score.'}:{order_field:'ordered_candidate_indices',count:rc.require_full_ranking?observation.environment.candidate_pool.length:runtime.protocol.top_k,delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'},recommendation:`${rc.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'}${twoStep} ${useScores?'Score every allowed candidate_index 1..N once as [candidate_index, score] in candidate_scores.':'Use only allowed_candidate_indices for ordered_candidate_indices. '+(rc.require_full_ranking?'Include every listed candidate index exactly once.':'Follow top_k for the delivery count.')} Return complete action JSON.`}}})}];
+    return [{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation:view,context:{...context,...(taskInstructions?{task_instructions:taskInstructions}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:observation.environment.candidate_pool.length,recommendation_contract:useScores?{order_field:'candidate_scores',count:observation.environment.candidate_pool.length,delivery:['replace_pending','append'],instruction:'Return candidate_scores as compact [candidate_index, score] integer pairs in sequential order [[1,s1],[2,s2],...,[N,sN]] (score 0-100: 80-100 strong match, 40-79 moderate, 0-39 weak; spread apart to avoid ties; no reason strings). Supply delivery explicitly. The runtime deterministically sorts by descending score.'}:{order_field:'ordered_candidate_indices',count:rc.require_full_ranking?observation.environment.candidate_pool.length:runtime.protocol.top_k,...(rc.min_slate?{min_count:rankAvailable?available:rc.min_slate}:{}),delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'},recommendation:`${rc.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'}${twoStep} ${useScores?'Score every allowed candidate_index 1..N once as [candidate_index, score] in candidate_scores.':'Use only allowed_candidate_indices for ordered_candidate_indices. '+(rc.require_full_ranking?'Include every listed candidate index exactly once.':rc.min_slate?(rankAvailable?`Only ${available} candidates are available and no tool calls remain. Recommend every available candidate.`:`Deliver at least ${rc.min_slate} items and at most top_k. A shorter list is rejected.`):'Follow top_k for the delivery count.')} Return complete action JSON.`}}})}];
   };
   async function requestDecision(observation,context,extra){
     const feedback=formatFeedback,messages=messagesFor(observation,context,extra);
@@ -475,8 +484,10 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
       const extra=phase?` Fixed-workflow ablation: execute the ${phase} phase; responses and history lookups may accompany it. Use edits:[] if no state changes are needed; acquire in the acquisition phase.`:partial?' Other acquisitions are still pending. Recommend useful known content or wait for the remaining evidence.':'';
       try{
         const constraints=observation.environment.recommendation_constraints;
-        const guidance=!phase&&constraints.mode==='acquire'&&constraints.state_update_enabled?feedRequirementGuidance:'';
-        decision=await requestDecision(observation,context,extra+guidance);
+        const guidance=!phase&&constraints.mode==='acquire'&&constraints.state_update_enabled&&!runtime.protocol.suppress_open_feed_guidance?feedRequirementGuidance:'';
+        const availableCount=observation.environment.candidate_pool.length,toolsLeft=observation.environment.budget?.remaining_tool_calls??0;
+        const floor=!phase&&constraints.min_slate?(availableCount<constraints.min_slate&&toolsLeft===0?` Only ${availableCount} candidates are available and no tool calls remain. Recommend every available candidate.`:` Deliver at least ${constraints.min_slate} items and no more than top_k. A shorter recommend is not accepted. Ending the task before that ranking is not accepted; choose the closest candidates already in the pool.`):'';
+        decision=await requestDecision(observation,context,extra+guidance+floor);
       }catch(e){if(!e.recoverableModelFormat||phase)throw e;return {model_format_error:e.message,new_actions:0,execution_results:[]};}
     }
     const normalized=normalizeDecision(decision,observation.environment.candidate_pool);normalizations.push(...normalized.repairs.map(r=>({...r,call_index:executionIndex})));
@@ -486,7 +497,7 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
     }
     let step;
     try{runtime.validateDecision(normalized.decision);step=await runtime.execute(normalized.decision,{phase,waitForAcquisitions:observation.environment.pending_acquisitions.length>0});}catch(e){
-      if(!['action_id_reuse_with_different_payload','action_id_already_in_progress','unsupported_content_types','unsupported_source_or_mode','source_ids_required','invalid_acquire_limit','tool_budget_exhausted','state_evidence_missing','invalid_decision','invalid_actions','invalid_dependency','dependency_cycle','invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_many_recommendations','invalid_delivery'].includes(e.message))throw e;
+      if(!['action_id_reuse_with_different_payload','action_id_already_in_progress','unsupported_content_types','unsupported_source_or_mode','source_ids_required','invalid_acquire_limit','tool_budget_exhausted','state_evidence_missing','invalid_decision','invalid_actions','invalid_dependency','dependency_cycle','invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_few_recommendations','too_many_recommendations','invalid_delivery','slate_required'].includes(e.message))throw e;
       for(const id of registered)actionInputs.delete(id);
       const call=modelCalls.findLast(x=>x.context?.call_index===executionIndex);if(call){call.error=e.message;call.error_details=e.details;}
       formatFeedback={error:e.message,call_index:executionIndex,...(e.details?{error_details:e.details}:{}),message:'No actions from this response were executed. Correct the reported issue and regenerate the decision with new action IDs.'};

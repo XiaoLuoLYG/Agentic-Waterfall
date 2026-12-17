@@ -168,20 +168,20 @@ test('normal model acquisition uses configured model and the same durable datase
  t.mock.method(globalThis,'fetch',async(address,options)=>{
   if(String(address).startsWith('http://127.0.0.1:'))return originalFetch(address,options);
   calls++;
-  if(new URL(address).hostname==='hn.algolia.com')return Response.json({hits:[1,2,3].map(n=>({objectID:String(n),title:'Offline public '+n,story_text:'Offline source body '+n}))});
+  if(new URL(address).hostname==='hn.algolia.com')return Response.json({hits:Array.from({length:15},(_,n)=>({objectID:String(n+1),title:'Offline public '+(n+1),story_text:'Offline source body '+(n+1)}))});
   assert.equal(String(address),'https://model.example/v1/chat/completions');
   const payload=JSON.parse(options.body);assert.equal(payload.model,model);assert.equal(options.headers.Authorization,'Bearer private-override-key');
   const observation=JSON.parse(payload.messages[1].content).observation,items=observation.environment.candidate_pool;
-  const action=items.length?{action_id:'recommend',kind:'recommend',arguments:{ordered_item_ids:[items[0].id],delivery:'replace_pending'}}:{action_id:'acquire',kind:'acquire',arguments:{source_ids:['hackernews'],query:'public',mode:'search',content_types:['text'],limit:1}};
+  const action=items.length>=15?{action_id:'recommend',kind:'recommend',arguments:{ordered_item_ids:items.slice(0,15).map(item=>item.id),delivery:'replace_pending'}}:{action_id:'acquire',kind:'acquire',arguments:{source_ids:['hackernews'],query:'public',mode:'search',content_types:['text'],limit:15}};
   return Response.json({choices:[{message:{content:JSON.stringify({decision_id:observation.decision_id,actions:[{...action,evidence_refs:[],depends_on:[]}]})}}]});
  });
  try{
   demo=await createLocalDemo({...s.options,modelKey:'private-override-key'});assert.equal(calls,0);const a=await account(demo,'dataset-owner');
   assert.equal((await a.api('/api/settings',{settings:{sources:['hackernews'],contentTypes:['text']}})).status,200);
-  const response=await a.api('/api/run',{sessionId:a.sid,command:'public'});assert.equal(response.status,200,await response.clone().text());const {run}=await response.json();assert.equal(run.slate.length,1);assert.equal(run.mode,'llm');assert.equal(run.runtime_source_sha256,'79d87e6b8bbc031727a43526768aba4765afec0b44c3e9bf06b2a9c39dd03905');
-  const status=await (await a.api('/api/dataset/status?sessionId='+a.sid)).json();assert.equal(status.archive_ready,true);assert.equal(status.contents,3);assert.equal(status.storage,'sqlite+files');
+  const response=await a.api('/api/run',{sessionId:a.sid,discoveryMethod:'waterfall',command:'public'});assert.equal(response.status,200,await response.clone().text());const {run}=await response.json();assert.equal(run.slate.length,15);assert.equal(run.mode,'llm');assert.equal(run.runtime_source_sha256,'79d87e6b8bbc031727a43526768aba4765afec0b44c3e9bf06b2a9c39dd03905');
+  const status=await (await a.api('/api/dataset/status?sessionId='+a.sid)).json();assert.equal(status.archive_ready,true);assert.equal(status.contents,15);assert.equal(status.storage,'sqlite+files');
   const exported=await a.api('/api/export?sessionId='+a.sid+'&format=dataset');assert.equal(exported.status,200);
-  const data=JSON.parse(gunzipSync(Buffer.from(await exported.arrayBuffer())));assert.equal(data.tables.tool_calls.find(call=>call.results?.length===3).results.length,3);assert.ok(data.tables.contents.some(item=>item.summary==='Offline source body 3'));assert.ok(!JSON.stringify(data).includes('private-override-key'));
+  const data=JSON.parse(gunzipSync(Buffer.from(await exported.arrayBuffer())));assert.equal(data.tables.tool_calls.find(call=>call.results?.length===15).results.length,15);assert.ok(data.tables.contents.some(item=>item.summary==='Offline source body 3'));assert.ok(!JSON.stringify(data).includes('private-override-key'));
   assert.ok(readdirSync(resolve(s.dataDir,'artifacts')).length>0);
   await demo.close();demo=await createLocalDemo(s.options);
   const restored=await client(demo,a.cookie)('/api/export?sessionId='+a.sid+'&format=dataset');assert.equal(restored.status,200);assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(await restored.arrayBuffer()))).tables.contents,data.tables.contents);

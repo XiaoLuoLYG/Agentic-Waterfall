@@ -20,7 +20,7 @@ function fixture(){
   lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:cards.length,selected_sources:['test']}};
 }
 
-test('positive tags and title fallback produce a deterministic unseen 200-card pool',()=>{
+test('positive tags and title fallback recall ten cards each and do not pad',()=>{
  const pool=fixture(),public_input={evidence:[
   {id:'seen-hash',type:'exposure',content_id:'ref-mismatched-2',content_hash:'2',event_time:'2026-01-01T00:00:00Z'},
   {id:'seen-alias',type:'exposure',content_id:'ref-3',event_time:'2026-01-01T00:00:01Z'},
@@ -28,7 +28,7 @@ test('positive tags and title fallback produce a deterministic unseen 200-card p
   {id:'newer',type:'feedback',value:'like',content_id:'ref-mismatched-0',content_hash:'0',title:'Camera',event_time:'2026-01-03T00:00:00Z'},
  ]};
  const input={user_id:'user',context_hash:'a'.repeat(64),public_input},first=selectResearchCandidates(pool,input),again=selectResearchCandidates(pool,input);
- assert.equal(first.cards.length,200);assert.equal(new Set(first.candidate_ids).size,200);assert(!first.candidate_ids.includes('content:2'));assert(!first.candidate_ids.includes('content:3'));
+ assert.equal(first.cards.length,20);assert.equal(new Set(first.candidate_ids).size,20);assert(!first.candidate_ids.includes('content:2'));assert(!first.candidate_ids.includes('content:3'));
  assert(!first.candidate_ids.includes('content:0'));assert(!first.candidate_ids.includes('content:1'));
  assert.deepEqual(first.candidate_ids,again.candidate_ids);assert.equal(first.candidate_set_sha256,again.candidate_set_sha256);
  assert.equal(first.lineage.path,undefined);assert.equal(first.lineage.manifest_path,undefined);
@@ -40,7 +40,7 @@ test('positive tags and title fallback produce a deterministic unseen 200-card p
  assert.equal(liked.title,'Card 0');assert.equal(liked.match,'content_hash');assert.deepEqual(liked.tags,['camera']);assert.deepEqual(liked.keywords,[]);assert.equal(liked.recalls[0].count,10);
  assert.equal(opened.title,'量子相机');assert.equal(opened.match,'content_hash');assert.deepEqual(opened.keywords,['量子','子相','相机']);assert.equal(opened.recalls[0].count,10);
  const basis=publicCandidateBasis(first);
- assert.equal(basis.tag_recall_total,10);assert.equal(basis.title_recall_total,10);assert.equal(basis.random_fill_count,180);assert.equal(basis.candidate_set_sha256,first.candidate_set_sha256);
+ assert.equal(basis.tag_recall_total,10);assert.equal(basis.title_recall_total,10);assert.equal(basis.random_fill_count,0);assert.equal(basis.candidate_count,20);assert.equal(basis.candidate_ceiling,100);assert.equal(basis.candidate_set_sha256,first.candidate_set_sha256);
  assert.equal(JSON.stringify(basis).includes('"candidate_ids"'),false);
  const changed=selectResearchCandidates(pool,{...input,context_hash:'d'.repeat(64)});
  assert.notEqual(changed.candidate_set_sha256,first.candidate_set_sha256);
@@ -64,6 +64,19 @@ test('tags carried by an unmatched live click sample the frozen pool before titl
  assert.equal(matched.audit.groups.find(group=>group.kind==='tag').candidate_ids.length,10);
  const missing=selectResearchCandidates(pool,{...input,public_input:{evidence:[{id:'live',type:'open',content_id:'live-bilibili',title:'量子相机',tags:['没有这个标签'],event_time:'2026-04-01T00:00:00Z'}]}});
  assert.deepEqual(missing.audit.positives[0].keywords,['量子','子相','相机']);assert.equal(missing.audit.groups.find(group=>group.kind==='title').candidate_ids.length,10);
+});
+
+test('more than ten tags share the 100-card ceiling and every tag appears',()=>{
+ const cards=Array.from({length:240},(_,i)=>card(i));
+ const tags=Array.from({length:12},(_,index)=>`topic-${String(index).padStart(2,'0')}`);
+ const tagCards=new Map(tags.map((tag,index)=>[tag,cards.slice(index*12,(index+1)*12)]));
+ const pool={cards,byContentId:new Map(),byContentHash:new Map(),byAlias:new Map(),tagCards,tagFrequency:new Map(tags.map(tag=>[tag,12])),termFrequency:new Map(),search:cards.map(value=>({card:value,title:new Set(),summary:new Set()})),lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:cards.length,selected_sources:['test']}};
+ const selection=selectResearchCandidates(pool,{user_id:'user',context_hash:'a'.repeat(64),public_input:{evidence:[{id:'many',type:'open',title:'Many topics',tags,event_time:'2026-05-01T00:00:00Z'}]}});
+ assert.equal(selection.cards.length,100);
+ const counts=selection.audit.groups.map(group=>group.candidate_ids.length);
+ assert.deepEqual(counts.slice(0,4),Array(4).fill(9));
+ assert.deepEqual(counts.slice(4),Array(8).fill(8));
+ assert.deepEqual(selection.audit.groups.map(group=>group.key),tags);
 });
 
 test('discovery search returns matching frozen cards without padding or seen cards',()=>{

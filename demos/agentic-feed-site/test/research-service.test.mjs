@@ -93,7 +93,7 @@ test('candidate preview is read-only and does not reveal or start on the 200 car
  try{
   const previewBody={user_id:randomUUID(),context_hash:'a'.repeat(64),public_input:{evidence:[{id:'liked',type:'feedback',value:'like',content_hash:'0',title:'Camera',event_time:'2026-03-02T00:00:00Z'},{id:'opened',type:'open',content_hash:'1',title:'量子相机',event_time:'2026-03-01T00:00:00Z'}]}};
   const response=await call(service,'/v1/candidates/preview',previewBody);assert.equal(response.status,200);const body=await response.json();
-  assert.equal(body.candidate_ids.length,200);assert.equal(body.basis.tag_recall_total,10);assert.equal(body.basis.title_recall_total,10);assert.equal(body.basis.random_fill_count,180);
+  assert.equal(body.candidate_ids.length,20);assert.equal(body.basis.tag_recall_total,10);assert.equal(body.basis.title_recall_total,10);assert.equal(body.basis.random_fill_count,0);assert.equal(body.basis.candidate_count,20);
   assert.equal(body.basis.positives[0].match,'content_hash');assert.equal(body.basis.positives[0].tags[0],'camera');assert.deepEqual(body.basis.positives[1].keywords,['量子','子相','相机']);
   assert.equal(JSON.stringify(body.basis).includes('"candidate_ids"'),false);assert.equal(JSON.stringify(body).includes('Summary 20'),false);assert.equal(runs,0);
   assert.equal((await call(service,'/v1/candidates/preview',{...previewBody,extra:true})).status,400);

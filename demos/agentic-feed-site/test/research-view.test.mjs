@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createResearchView,createResearchDataView} from '../public/research-view.js';
+import {visibleAgentHistories} from '../lib/waterfall/research-input.mjs';
 
 function deferred(){
  let resolve;
@@ -68,12 +69,14 @@ test('preparing shows the shared input and requires confirmation before starting
 test('the confirmation preview keeps full evidence and sources collapsed while showing recent commands',async t=>{
  const get=dom(t),input=preparation();
  input.public_input.evidence=[...Array.from({length:60},(_,index)=>({type:'open',id:'behavior-'+index})),...Array.from({length:7},(_,index)=>({type:'command',text:'近期指令-'+index}))];
+ input.agent_histories=visibleAgentHistories(input.public_input,{behaviorIds:input.public_input.evidence.filter(row=>row.type!=='command').map(row=>row.id),methods:['waterfall','clawrec','i2agent','generic-agent']});
  input.methods=input.methods.map(id=>({id}));input.sources=[{id:'articles',name:'图文库',settings:{large:'完整来源配置'}},{id:'videos',name:'视频库'}];
  const view=createResearchView({getSession:()=>({session_id:'account-A'}),notice:()=>{},onPreparing:()=>{},api:async path=>path==='/api/research/prepare'?{preparation:input}:{study:null}});
  await view.enter('rating');await get('#researchStart').handlers.click();
  const html=get('#researchPreparation').innerHTML,visible=html.replace(/<details>[\s\S]*?<\/details>/g,'');
- assert.match(html,/正常浏览与近期指令（共 67 条）/);
- assert.match(html,/<details><summary>查看完整行为输入<\/summary>/);
+ assert.match(html,/送给各系统的历史画像（共同行为 67 条）/);
+ assert.match(html,/<details><summary>查看送给各系统的历史画像<\/summary>/);
+ assert.match(html,/Waterfall/);assert.match(html,/首轮只放入窗口内的行为/);
  assert.match(html,/<details><summary>查看完整来源信息<\/summary>/);
  assert.equal(/<details\s+open/.test(html),false);
  assert.match(visible,/摄影/);assert.match(visible,/最近/);
@@ -86,15 +89,15 @@ test('the confirmation preview keeps full evidence and sources collapsed while s
  assert.match(visible,/本次准备没有候选生成依据/);
 });
 
-test('the confirmation preview shows how the 200 candidates were chosen without revealing the cards',async t=>{
+test('the confirmation preview shows how the candidates were chosen without revealing the cards',async t=>{
  const get=dom(t),input=preparation('blind');
- input.candidate_basis={positives:[{title:'已点开的相机',action:'open',event_time:'2026-03-01T00:00:00Z',match:'content_hash',tags:['camera'],keywords:[],recalls:[{kind:'tag',key:'camera',count:10}]},{title:'量子相机',action:'like',event_time:'2026-03-02T00:00:00Z',match:'ref-*',tags:[],keywords:['量子','相机'],recalls:[{kind:'title',keywords:['量子','相机'],count:8}]}],tag_recall_total:10,title_recall_total:8,random_fill_count:182,candidate_set_sha256:'ab'.repeat(32)};
+ input.candidate_basis={positives:[{title:'已点开的相机',action:'open',event_time:'2026-03-01T00:00:00Z',match:'content_hash',tags:['camera'],keywords:[],recalls:[{kind:'tag',key:'camera',count:10}]},{title:'量子相机',action:'like',event_time:'2026-03-02T00:00:00Z',match:'ref-*',tags:[],keywords:['量子','相机'],recalls:[{kind:'title',keywords:['量子','相机'],count:8}]}],tag_recall_total:10,title_recall_total:8,random_fill_count:0,candidate_count:18,candidate_ceiling:100,candidate_set_sha256:'ab'.repeat(32)};
  const view=createResearchView({getSession:()=>({session_id:'account-A'}),notice:()=>{},onPreparing:()=>{},api:async path=>path==='/api/research/prepare'?{preparation:input}:{study:null}});
  await view.enter('blind');await get('#researchStart').handlers.click();
  const html=get('#researchPreparation').innerHTML;
- assert.match(html,/200张候选的生成依据/);assert.match(html,/已点开的相机 · 点开 · 2026-03-01T00:00:00Z/);assert.match(html,/身份匹配：content_hash/);
+ assert.match(html,/本次 18 张候选的生成依据/);assert.match(html,/已点开的相机 · 点开 · 2026-03-01T00:00:00Z/);assert.match(html,/身份匹配：content_hash/);
  assert.match(html,/保留标签：camera（用上 10 张）/);assert.match(html,/量子相机 · 点赞/);assert.match(html,/身份匹配：ref-\*/);assert.match(html,/标题关键词：量子、相机/);
- assert.match(html,/标签 camera：10 张/);assert.match(html,/关键词 量子、相机：8 张/);assert.match(html,/标签召回 10 张。用上的标签：camera 10 张。标题召回 8 张，随机补齐 182 张/);
+ assert.match(html,/标签 camera：10 张/);assert.match(html,/关键词 量子、相机：8 张/);assert.match(html,/标签召回 10 张。用上的标签：camera 10 张。标题召回 8 张。上限 100 张/);
  assert.match(html,/候选集 hash：abababab/);assert.equal(html.includes('SECRET-POOL-CARD'),false);assert.equal(html.includes('candidate_ids'),false);
 });
 

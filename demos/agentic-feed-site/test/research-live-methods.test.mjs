@@ -29,7 +29,7 @@ async function setup(options={}){
   const data=input;return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'get',kind:'acquire',arguments:{source_ids:['zhihu'],mode:'search',query:'camera',limit:8},evidence_refs:[],depends_on:[]},{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:cards.slice(0,5).map(x=>x.id),delivery:'replace_pending'},evidence_refs:[],depends_on:['get']}]});
  };
  const pythonCall=async(operation,payload)=>{python.push({operation,payload});if(operation==='packets')return {packets:'## Update Packet 1\nactual visible evidence'};if(operation==='i2agent')return {ordered_item_ids:payload.candidates.map(x=>x.id),model_calls:5,source_sha256:'author-pin'};if(operation==='fixed')return {ordered_item_ids:payload.catalog.map(x=>x.id),acquired_ids:payload.catalog.map(x=>x.id),retrieval:'BM25+BGE-M3 RRF(60)',reranker:'BAAI/bge-reranker-v2-m3'};throw Error('unexpected Python operation');};
- const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,sourceConfig:{},acquireSource:async(action,config,{limit})=>({source:action.source,status:'ok',items:cards.map(x=>({...x,id:action.source==='zhihu'?x.id:`${action.source}-${x.id}`,source:action.source})).slice(0,limit)}),modelCall,pythonCall,archive:entry=>archive.push(structuredClone(entry)),...options});
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,sourceConfig:{},acquireSource:async(action,config,{limit})=>({source:action.source,status:'ok',items:cards.map(x=>({...x,id:action.source==='zhihu'?x.id:`${action.source}-${x.id}`,source:action.source})).slice(0,limit)}),modelCall,pythonCall,archive:entry=>archive.push(structuredClone(entry)),methodIds:['waterfall','clawrec','i2agent','generic-agent','fixed-retrieval'],...options});
  return {run,calls,python,archive,modelCall};
 }
 
@@ -130,13 +130,13 @@ test('i2Agent accepts up to 200 candidates and records its full acquired pool',a
  const twentyFive=Array.from({length:25},(_,i)=>({...cards[0],id:`candidate-${i}`,content_hash:`candidate-${i}`}));
  const {run}=await setup({acquireSource:async()=>({status:'ok',items:twentyFive})});const input=snapshot();input.available_sources=[capabilities[0]];
  const result=await run({snapshot:input,session:{session_id:'s'},userId:'u',data_origin:'test_only'});const i2=result.methods.find(x=>x.method_id==='i2agent');
- assert.equal(i2.status,'submitted');assert.equal(i2.adapter_protocol.candidate_cap,200);assert.equal(i2.adapter_protocol.acquired_pool_count,25);assert.equal(i2.adapter_protocol.selected_candidate_count,24);assert.equal(i2.acquired_ids.length,25);
- const task=i2.trace.find(x=>x.operation==='i2agent').payload;assert.equal(task.candidates.length,24);assert.ok(!task.candidates.some(x=>x.id===task.contrast.id));assert.equal(result.environment.method_protocols.i2agent.candidate_cap,200);
+ assert.equal(i2.status,'submitted'); assert.equal(i2.adapter_protocol.candidate_cap,100);assert.equal(i2.adapter_protocol.acquired_pool_count,25);assert.equal(i2.adapter_protocol.selected_candidate_count,24);assert.equal(i2.acquired_ids.length,25);
+ const task=i2.trace.find(x=>x.operation==='i2agent').payload;assert.equal(task.candidates.length,24);assert.ok(!task.candidates.some(x=>x.id===task.contrast.id));assert.equal(result.environment.method_protocols.i2agent.candidate_cap,100);
 });
 
-test('all five methods rank the same deterministic 200-card pool without live retrieval',async()=>{
+test('all five methods rank the same recalled pool without live retrieval',async()=>{
  const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
- const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map(),tagFrequency:new Map(),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map([['camera',frozen.slice(0,30)]]),tagFrequency:new Map([['camera',30]]),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
  const calls=[];const python=[];
  const modelCall=async request=>{
   calls.push(request);const data=JSON.parse(request.messages.at(-1).content);
@@ -156,16 +156,146 @@ test('all five methods rank the same deterministic 200-card pool without live re
  };
  let sourceCalls=0;
  const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall,pythonCall,acquireSource:async()=>{sourceCalls++;throw Error('live source forbidden');},methodIds:['waterfall','clawrec','i2agent','generic-agent','fixed-retrieval']});
- const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A'},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B'}];
+ const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A',tags:['camera']},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B',tags:['camera']}];
  const selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[], 'u')});
  const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+ assert.equal(selection.candidate_ids.length,10);
  assert.equal(sourceCalls,0);assert.equal(result.environment.network_sources,false);assert.deepEqual(result.environment.candidate_ids,selection.candidate_ids);
- assert.ok(result.methods.every(method=>method.status==='submitted'&&method.acquired_ids.length===200&&method.slate.length===5));
+ assert.ok(result.methods.every(method=>method.status==='submitted'&&method.acquired_ids.length===10&&method.slate.length===5));
  assert.ok(result.methods.every(method=>method.acquired_ids.every((id,index)=>id===result.environment.candidate_ids[index])));
- assert.equal(python.find(call=>call.operation==='i2agent').payload.candidates.length,200);
+ assert.equal(python.find(call=>call.operation==='i2agent').payload.candidates.length,10);
  assert.equal(python.find(call=>call.operation==='i2agent').payload.contrast,undefined);
- assert.equal(python.find(call=>call.operation==='fixed').payload.catalog.length,200);
+ assert.equal(python.find(call=>call.operation==='fixed').payload.catalog.length,10);
  assert.ok(!JSON.stringify(calls).includes('PRIVATE_'));
+});
+
+test('Waterfall and ClawRec may search the frozen pool when the shared sample is unsuitable',async()=>{
+ const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ const extra={id:'content:extra',content_id:'content:extra',content_version_id:'version:extra',content_hash:'extra',source_item_id:'extra',source:'zhihu',title:'摄影教程',summary:'镜头',url:'https://example.com/extra',origin:'frozen_pool',modality:'text'};
+ const candidatePool={cards:frozen,byContentId:new Map([[extra.content_id,{card:extra,tags:[]}]]),tagCards:new Map([['camera',frozen.slice(0,30)]]),tagFrequency:new Map([['camera',30]]),termFrequency:new Map(),search:[{card:extra,title:new Set(['摄影','影教','教程']),summary:new Set(['镜头'])}],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ let sourceCalls=0;const calls=[];
+ const modelCall=async request=>{
+  calls.push(request);const data=JSON.parse(request.messages.at(-1).content);
+  if(data.stage==='state')return receipt({user_state_md:'# User State',state_updates_md:'Update Packet 1',negative_signals_md:'None'});
+  if(data.stage==='plan')return receipt({plan_md:'## Display Plan\nNeed a closer match\n## Search Instructions\n### [search-1]\n- Platform: zhihu\n- Mode: search\n- Query: 摄影'});
+  if(data.stage==='curate'){const hit=data.input.search_results[0].response.items[0];return receipt({sections:[{label:'Best',topic:'Shared',cards:[{title:hit.title,source:hit.source,href:hit.url,summary:hit.summary},...data.input.candidates.slice(0,4).map(item=>({title:item.title,source:item.source,href:item.url,summary:item.summary}))]}]});}
+  if(data.stage==='generic-agent')return receipt({state:'shared state',ordered_indices:[1,2,3,4,5]});
+  const pool=data.observation.environment.candidate_pool,found=pool.find(item=>item.id==='content:extra');
+  if(!found)return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'get',kind:'acquire',arguments:{source_ids:['zhihu'],mode:'search',query:'摄影',limit:8},evidence_refs:[],depends_on:[]}]});
+  return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:[found.id,...pool.filter(item=>item.id!==found.id).slice(0,4).map(item=>item.id)],delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]});
+ };
+ const pythonCall=async(operation,payload)=>{
+  if(operation==='packets')return {packets:'## Update Packet 1'};
+  if(operation==='i2agent')return {ordered_item_ids:payload.candidates.map(item=>item.id),model_calls:5,source_sha256:'author-pin'};
+  throw Error('unexpected operation');
+ };
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall,pythonCall,acquireSource:async()=>{sourceCalls++;throw Error('live source forbidden');},methodIds:['waterfall','clawrec','i2agent','generic-agent']});
+ const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A',tags:['camera']},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B',tags:['camera']}];
+ const selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[], 'u')});
+ const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+ assert.equal(sourceCalls,0);assert.equal(result.environment.network_sources,false);assert.deepEqual(result.environment.pool_search_methods,['waterfall','clawrec']);
+ for(const id of ['waterfall','clawrec']){const method=result.methods.find(item=>item.method_id===id);assert.equal(method.status,'submitted',method.error);assert.equal(method.acquired_ids.length,11);assert.equal(method.slate[0].id,'content:extra');assert.equal(method.protocol.max_tool_calls,id==='clawrec'?null:8);assert.equal(method.protocol.pool_search,'frozen_content_pool_when_shared_sample_is_insufficient');}
+ for(const id of ['i2agent','generic-agent']){const method=result.methods.find(item=>item.method_id===id);assert.equal(method.status,'submitted',method.error);assert.equal(method.acquired_ids.length,10);assert.ok(method.acquired_ids.every(item=>item!=='content:extra'));assert.equal(method.protocol.max_tool_calls,0);}
+ const waterfallNote=calls.filter(request=>request.messages?.[0]?.content?.includes('shared sample from the frozen content pool'));
+ assert.ok(waterfallNote.length);assert.ok(waterfallNote.every(request=>!request.messages[0].content.includes('read the user\'s words before treating a task as exclusive')));
+ assert.ok(calls.some(request=>JSON.parse(request.messages.at(-1).content).stage==='generic-agent'&&JSON.parse(request.messages.at(-1).content).input.output_contract.instructions.includes('Do not search')));
+});
+
+test('ClawRec runs a search plan longer than 16 instead of rejecting it',async()=>{
+ const frozen=Array.from({length:30},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map([['camera',frozen.slice(0,10)]]),tagFrequency:new Map([['camera',10]]),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ const plan=count=>['## Display Plan','### [col]','- Theme-Title: Need','## Search Instructions',...Array.from({length:count},(_,index)=>`### [search-${String(index+1).padStart(3,'0')}]\n- Target-Column-Id: col\n- Platform: zhihu\n- Mode: search\n- Query: topic ${index+1}`)].join('\n');
+ const once=async count=>{
+  const modelCall=async request=>{
+   const data=JSON.parse(request.messages.at(-1).content);
+   if(data.stage==='state')return receipt({user_state_md:'# User State',state_updates_md:'Update Packet 1',negative_signals_md:'None'});
+   if(data.stage==='plan')return receipt({plan_md:plan(count)});
+   if(data.stage==='curate')return receipt({sections:[{label:'Best',topic:'Shared',cards:data.input.candidates.slice(0,5).map(item=>({title:item.title,source:item.source,href:item.url,summary:item.summary}))}]});
+   const ids=data.observation.environment.candidate_pool.slice(0,5).map(item=>item.id);
+   return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:ids,delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]});
+  };
+  const pythonCall=async operation=>{if(operation==='packets')return {packets:'## Update Packet 1'};throw Error('unexpected operation');};
+  const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall,pythonCall,acquireSource:async()=>{throw Error('live source forbidden');},methodIds:['waterfall','clawrec']});
+  const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A',tags:['camera']}];
+  const selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[],'u')});
+  const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+  return result.methods.find(method=>method.method_id==='clawrec');
+ };
+ const accepted=await once(17);
+ assert.equal(accepted.status,'submitted',accepted.error);assert.equal(accepted.resources.source_requests,17);assert.equal(accepted.slate.length,5);
+});
+
+test('i2Agent retries one truncated ranking with a larger answer budget',async()=>{
+ const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map([['camera',frozen.slice(0,30)]]),tagFrequency:new Map([['camera',30]]),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ const calls=[];
+ const modelCall=async request=>{
+  calls.push(request);
+  if(request.max_tokens===4096)return {attempt_id:crypto.randomUUID(),status:'success',finish_reason:'length',content:'',usage:{completion_tokens:4096}};
+  if(request.max_tokens===8192)return receipt({ok:true});
+  const data=JSON.parse(request.messages.at(-1).content);
+  const ids=data.observation.environment.candidate_pool.slice(0,5).map(item=>item.id);
+  return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:ids,delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]});
+ };
+ const pythonCall=async(operation,payload,model)=>{
+  if(operation!=='i2agent')throw Error('unexpected operation');
+  const value=await model({messages:[{role:'system',content:'rank'}],max_tokens:4096});
+  assert.equal(value.ok,true);
+  return {ordered_item_ids:payload.candidates.map(item=>item.id),model_calls:6,source_sha256:'author-pin'};
+ };
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall,pythonCall,acquireSource:async()=>{throw Error('live source forbidden');},methodIds:['waterfall','i2agent']});
+ const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A',tags:['camera']},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B',tags:['camera']}];
+ const selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[], 'u')});
+ const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+ const method=result.methods.find(item=>item.method_id==='i2agent');
+ assert.equal(method.status,'submitted',method.error);
+ assert.equal(method.slate.length,5);
+ const ranking=calls.filter(request=>request.max_tokens===4096||request.max_tokens===8192);
+ assert.deepEqual(ranking.map(request=>request.max_tokens),[4096,8192]);
+ assert.ok(ranking.every(request=>request.enable_thinking===false&&request.thinking.type==='disabled'&&request.extra_body.thinking.type==='disabled'));
+ assert.match(ranking[1].messages[0].content,/exactly one string/);
+});
+
+test('MARS, RecAgent and TF-IDF use their experiment contracts on the shared pool',async()=>{
+ const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map([['camera',frozen.slice(0,30)]]),tagFrequency:new Map([['camera',30]]),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ const modelCall=async request=>{
+  const content=request.messages?.at(-1)?.content||'';
+  if(content.startsWith('Derive a complete'))return receipt({preferences:[{id:'p1',category:'topic',statement:'cameras',strength:.5,evidence:1}]});
+  if(content.startsWith('Synthesize preferences'))return receipt({profile:'cameras'});
+  if(content.startsWith('Score each supplied')){const payload=JSON.parse(content.slice(content.indexOf('\nINPUT: ')+8));return receipt({scores:payload.candidates.map(item=>({id:item.id,score:1}))});}
+  if(request.temperature===.1&&request.max_tokens===8192)return {attempt_id:'recagent',status:'success',finish_reason:'stop',content:'author-ranking',usage:{prompt_tokens:1,completion_tokens:1}};
+  const data=JSON.parse(content),ids=data.observation.environment.candidate_pool.slice(0,5).map(item=>item.id);
+  return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:ids,delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]});
+ };
+ let rankCalls=0;
+ const pythonCall=async(operation,payload,model)=>{
+  if(operation==='tfidf'){assert.equal(payload.corpus.length,220);assert.equal(payload.candidate_ids.length,10);assert.ok(payload.history.some(text=>text.includes('Camera A')));return {ordered_item_ids:[...payload.candidate_ids].reverse(),nonzero_candidates:1};}
+  if(operation==='recagent'){assert.equal(payload.candidates.length,10);assert.equal(payload.history.filter(item=>item.title==='Camera A').length,1);assert.equal(await model({messages:[{role:'user',content:'rank'}],temperature:.1,max_tokens:8192}),'author-ranking');return {ordered_item_ids:payload.candidates.map(item=>item.id)};}
+  throw Error(operation);
+ };
+ const wrappedModel=async request=>{assert.equal(request.enable_thinking,false);assert.equal(request.thinking.type,'disabled');assert.equal(request.extra_body.thinking.type,'disabled');if((request.messages?.at(-1)?.content||'').startsWith('Score each supplied'))rankCalls++;return modelCall(request);};
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall:wrappedModel,pythonCall,acquireSource:async()=>{throw Error('live source forbidden');},methodIds:['waterfall','mars','recagent','tfidf']});
+ const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A',tags:['camera']},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B',tags:['camera']}];
+ const selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[], 'u')});
+ const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+ for(const id of ['mars','recagent','tfidf','waterfall'])assert.equal(result.methods.find(method=>method.method_id===id).status,'submitted',result.methods.find(method=>method.method_id===id).error);
+ assert.equal(rankCalls,1);
+ const ids=selection.candidate_ids;
+ assert.equal(result.methods.find(method=>method.method_id==='tfidf').slate[0].id,ids.at(-1));
+ assert.equal(result.methods.find(method=>method.method_id==='recagent').slate[0].id,ids[0]);
+ assert.equal(result.methods.find(method=>method.method_id==='mars').slate.length,5);
+});
+
+test('default TF-IDF ranks by the experiment cosine and keeps ties in input order',()=>{
+ const script=resolve(here,'../scripts/research-python.py');
+ const input={operation:'tfidf',corpus:[{id:'camera',text:'camera lens'},{id:'soup',text:'cooking soup'},{id:'other',text:'camera bag'}],history:['lens'],candidate_ids:['soup','other','camera']};
+ const result=spawnSync('python3',[script,researchRoot],{input:JSON.stringify(input)+'\n',encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
+ assert.equal(result.status,0,result.stderr);const output=JSON.parse(result.stdout.trim());
+ assert.deepEqual(output.value.ordered_item_ids[0],'camera');
+ const tied={operation:'tfidf',corpus:[{id:'a',text:'same words'},{id:'b',text:'same words'}],history:[],candidate_ids:['a','b']};
+ const same=spawnSync('python3',[script,researchRoot],{input:JSON.stringify(tied)+'\n',encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
+ assert.equal(same.status,0,same.stderr);assert.deepEqual(JSON.parse(same.stdout.trim()).value.ordered_item_ids,['a','b']);
 });
 
 test('a mismatched frozen preview stops before any method starts',async()=>{
@@ -239,20 +369,20 @@ test('generic Agent retains a falsy JSON memory value in the next group',async()
 });
 
 test('online roster executes the four original methods without invoking fixed retrieval',async()=>{
- const {ONLINE_METHODS}=await import('../lib/waterfall/research-methods.mjs');
- const {run,python}=await setup({methodIds:ONLINE_METHODS});
+ const originalOnline=['waterfall','clawrec','i2agent','generic-agent'];
+ const {run,python}=await setup({methodIds:originalOnline});
  const result=await run({snapshot:snapshot(),userId:'four-qa',session:{session_id:'four-qa',record_kind:'synthetic'},data_origin:'test_only'});
- assert.deepEqual(result.methods.map(method=>method.method_id),ONLINE_METHODS);
+ assert.deepEqual(result.methods.map(method=>method.method_id),originalOnline);
  assert.ok(result.methods.every(method=>method.status==='submitted'));
  assert.equal(python.some(call=>call.operation==='fixed'),false);
 });
 
 test('four live methods can await networking concurrently without changing result order',async()=>{
- const {ONLINE_METHODS}=await import('../lib/waterfall/research-methods.mjs');
+ const originalOnline=['waterfall','clawrec','i2agent','generic-agent'];
  const original=await setup(),started=new Set();let release;const gate=new Promise(resolve=>release=resolve);
- const {run}=await setup({methodIds:ONLINE_METHODS,archive:entry=>{if(entry.event==='method_start')started.add(entry.method_id);},modelCall:async request=>{await gate;return original.modelCall(request);}});
+ const {run}=await setup({methodIds:originalOnline,archive:entry=>{if(entry.event==='method_start')started.add(entry.method_id);},modelCall:async request=>{await gate;return original.modelCall(request);}});
  const pending=run({snapshot:snapshot(),userId:'parallel-qa',session:{session_id:'parallel-qa',record_kind:'synthetic'},data_origin:'test_only'});
  await new Promise(resolve=>setImmediate(resolve));
  try{assert.equal(started.size,4);}finally{release();}
- const result=await pending;assert.deepEqual(result.methods.map(method=>method.method_id),ONLINE_METHODS);assert.equal(result.environment.method_scheduling,'parallel');
+ const result=await pending;assert.deepEqual(result.methods.map(method=>method.method_id),originalOnline);assert.equal(result.environment.method_scheduling,'parallel');
 });

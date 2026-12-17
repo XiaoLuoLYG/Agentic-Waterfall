@@ -3,9 +3,17 @@ import {createHash} from 'node:crypto';
 import {existsSync,readFileSync,realpathSync} from 'node:fs';
 import {basename,dirname,isAbsolute,join} from 'node:path';
 import {gunzipSync} from 'node:zlib';
+import {RESEARCH_CANDIDATE_CEILING} from './research-methods.mjs';
 
-export const RESEARCH_CANDIDATE_COUNT=200;
-export const RESEARCH_SAMPLER_VERSION='positive-tags-10-title-10-v1';
+export {RESEARCH_CANDIDATE_CEILING};
+export const RESEARCH_RECALL_QUOTA=10;
+export const RESEARCH_SAMPLER_VERSION='positive-tags-fair-v2';
+// Ten or fewer recall groups each keep ten cards. More groups share the ceiling evenly, newest first.
+function recallQuotas(groupCount){
+ if(groupCount<=RESEARCH_RECALL_QUOTA)return Array(groupCount).fill(RESEARCH_RECALL_QUOTA);
+ const base=Math.floor(RESEARCH_CANDIDATE_CEILING/groupCount),extra=RESEARCH_CANDIDATE_CEILING%groupCount;
+ return Array.from({length:groupCount},(_,index)=>index<extra?base+1:base);
+}
 const BROAD_FREQUENCY=500;
 const positive=row=>row.type==='open'||row.type==='feedback'&&['like','save'].includes(row.value);
 const viewed=row=>row.content_id&&(row.type==='open'||row.type==='exposure'||row.type==='feedback');
@@ -83,12 +91,34 @@ export function readResearchContentPool(path){
  };
 }
 
-export function searchDiscoveryPool(pool,{source,query='',modality,excludedIds=[],limit=6}={}){
+function phraseHit(text,needle){
+ const hay=String(text??'').normalize('NFKC').toLowerCase();
+ if(!/[\p{Script=Han}]/u.test(needle)&&/^[a-z0-9]+(?: [a-z0-9]+)*$/.test(needle)){
+  const pattern=needle.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/ /g,'[^a-z0-9]+');
+  return new RegExp(`(?:^|[^a-z0-9])${pattern}(?:[^a-z0-9]|$)`).test(hay);
+ }
+ return hay.includes(needle);
+}
+
+export function searchDiscoveryPool(pool,{source,query='',modality,excludedIds=[],limit=6,match='terms'}={}){
  const allowed=new Set(Array.isArray(modality)?modality.filter(Boolean):modality?[modality]:[]);
  const excluded=new Set((excludedIds||[]).filter(id=>typeof id==='string'&&id));
  const requested=Number.isInteger(limit)&&limit>0?Math.min(limit,50):6;
- const queryTerms=[...terms(query)];
- if(!queryTerms.length||typeof source!=='string'||!source)return [];
+ const needle=String(query??'').normalize('NFKC').trim().toLowerCase();
+ const phrase=match==='phrase';
+ const queryTerms=phrase?[]:[...terms(query)];
+ if((phrase?!needle:!queryTerms.length)||typeof source!=='string'||!source)return [];
+ if(phrase)return pool.search
+  .filter(({card})=>card.source===source&&(!allowed.size||allowed.has(card.modality))&&!excluded.has(card.id)&&!excluded.has(card.content_id))
+  .map(row=>{
+   const tags=pool.byContentId.get(row.card.content_id)?.tags||[];
+   const score=(phraseHit(row.card.title,needle)?2:0)+(phraseHit(row.card.summary,needle)?1:0)+(tags.some(tag=>phraseHit(tag,needle))?2:0);
+   return {row,tags,score};
+  })
+  .filter(item=>item.score>0)
+  .sort((a,b)=>b.score-a.score||a.row.card.id.localeCompare(b.row.card.id))
+  .slice(0,requested)
+  .map(item=>({...item.row.card,...(item.tags.length?{tags:[...item.tags]}:{})}));
  return pool.search
   .filter(({card})=>card.source===source&&(!allowed.size||allowed.has(card.modality))&&!excluded.has(card.id)&&!excluded.has(card.content_id))
   .map(row=>{
@@ -102,48 +132,56 @@ export function searchDiscoveryPool(pool,{source,query='',modality,excludedIds=[
   .map(item=>({...item.row.card,...(item.tags.length?{tags:[...item.tags]}:{})}));
 }
 
-export function selectResearchCandidates(pool,{user_id,context_hash,public_input,count=RESEARCH_CANDIDATE_COUNT}){
- assert(pool?.cards?.length>=count&&typeof user_id==='string'&&user_id&&/^[a-f0-9]{64}$/i.test(context_hash),'invalid candidate selection input');
+export function selectResearchCandidates(pool,{user_id,context_hash,public_input}={}){
+ assert(pool?.cards?.length&&typeof user_id==='string'&&user_id&&/^[a-f0-9]{64}$/i.test(context_hash),'invalid candidate selection input');
  const evidence=public_input?.evidence||[];
  const seen=new Set(evidence.filter(viewed).map(row=>locate(pool,row).record?.card.content_id||row.content_id).filter(Boolean));
  const seed_sha256=sha([user_id,context_hash,pool.lineage.corpus_sha256,RESEARCH_SAMPLER_VERSION]);
- const selected=new Map(),groups=[],usedTags=new Set(),basisPositives=[];
- const addGroup=(kind,key,event,cards,extra={})=>{
+ const selected=new Map(),groups=[],basisPositives=[];
+ const listed=value=>Array.isArray(value)?value:typeof value==='string'&&value?[value]:[];
+ const usableFrom=values=>[...new Set(listed(values).map(canonicalTag).filter(Boolean))].filter(tag=>!urlTag(tag)&&(pool.tagFrequency.get(tag)||0)<BROAD_FREQUENCY).sort();
+ const positives=evidence.filter(positive).sort((a,b)=>String(b.event_time||b.available_at||'').localeCompare(String(a.event_time||a.available_at||''))||String(b.id||'').localeCompare(String(a.id||'')));
+ const prepared=positives.map(event=>{
+  const located=locate(pool,event),source=located.record;
+  const fromCard=usableFrom(source?.tags),usable=fromCard.length?fromCard:usableFrom(event.tags);
+  const keywords=[...terms(source?.card.title||event.title)].filter(term=>(pool.termFrequency.get(term)||0)<BROAD_FREQUENCY);
+  return {event,located,source,usable,keywords};
+ });
+ const planned=[],owned=new Set();
+ for(const row of prepared){
+  const fresh=row.usable.filter(tag=>!owned.has(tag)&&(pool.tagCards.get(tag)||[]).some(card=>!seen.has(card.content_id)));
+  if(fresh.length){for(const tag of fresh){owned.add(tag);planned.push({kind:'tag',key:tag,row});}continue;}
+  if(row.usable.some(tag=>owned.has(tag))||!row.keywords.length)continue;
+  const ranked=pool.search.some(({card,title,summary})=>!seen.has(card.content_id)&&row.keywords.some(term=>title.has(term)||summary.has(term)));
+  if(ranked)planned.push({kind:'title',key:row.event.content_id||row.event.id||row.event.title,row});
+ }
+ const quotas=recallQuotas(planned.length);
+ planned.forEach((group,index)=>{group.quota=quotas[index];});
+ const recallOf=new Map();
+ const take=(group,cards,extra={})=>{
   const accepted=[];
-  for(const card of cards){if(selected.size>=count||seen.has(card.content_id)||selected.has(card.content_id))continue;selected.set(card.content_id,card);accepted.push(card.content_id);}
-  if(accepted.length)groups.push({kind,key,evidence_id:event.id||null,evidence_time:event.event_time||event.available_at||null,candidate_ids:accepted,...extra});
+  for(const card of cards){if(selected.size>=RESEARCH_CANDIDATE_CEILING||seen.has(card.content_id)||selected.has(card.content_id))continue;selected.set(card.content_id,card);accepted.push(card.content_id);if(accepted.length>=group.quota)break;}
+  if(accepted.length)groups.push({kind:group.kind,key:group.key,evidence_id:group.row.event.id||null,evidence_time:group.row.event.event_time||group.row.event.available_at||null,candidate_ids:accepted,...extra});
   return accepted.length;
  };
- const positives=evidence.filter(positive).sort((a,b)=>String(b.event_time||b.available_at||'').localeCompare(String(a.event_time||a.available_at||''))||String(b.id||'').localeCompare(String(a.id||'')));
- for(const event of positives){
-  const located=locate(pool,event),source=located.record;
-  const listed=value=>Array.isArray(value)?value:typeof value==='string'&&value?[value]:[];
-  const usableFrom=values=>[...new Set(listed(values).map(canonicalTag).filter(Boolean))].filter(tag=>!urlTag(tag)&&(pool.tagFrequency.get(tag)||0)<BROAD_FREQUENCY).sort();
-  const fromCard=usableFrom(source?.tags),usable=fromCard.length?fromCard:usableFrom(event.tags);
-  let keywords=usable.length?[]:[...terms(source?.card.title||event.title)].filter(term=>(pool.termFrequency.get(term)||0)<BROAD_FREQUENCY);
-  const item={evidence_id:event.id||null,title:source?.card.title||event.title||'',action:event.type==='open'?'open':event.value,event_time:event.event_time||event.available_at||null,match:located.match,tags:usable,keywords,recalls:[]};
-  basisPositives.push(item);
-  if(usable.length){
-   let drew=false;
-   for(const tag of usable){
-    if(usedTags.has(tag)){item.recalls.push({kind:'tag',key:tag,count:0,already_counted:true});drew=true;continue;}
-    const matches=deterministic(pool.tagCards.get(tag)||[],seed_sha256,`tag:${tag}`).filter(card=>!seen.has(card.content_id)&&!selected.has(card.content_id)).slice(0,10);
-    const count=addGroup('tag',tag,event,matches);
-    item.recalls.push({kind:'tag',key:tag,count});
-    if(count){usedTags.add(tag);drew=true;}
-   }
-   if(drew)continue;
-   keywords=[...terms(source?.card.title||event.title)].filter(term=>(pool.termFrequency.get(term)||0)<BROAD_FREQUENCY);
-   item.keywords=keywords;
-  }
-  if(!keywords.length)continue;
-  const ranked=pool.search.map(({card,title,summary})=>({card,score:keywords.reduce((score,term)=>score+(title.has(term)?2:summary.has(term)?1:0),0)}))
-   .filter(row=>row.score>0&&!seen.has(row.card.content_id)&&!selected.has(row.card.content_id))
-   .sort((a,b)=>b.score-a.score||a.card.id.localeCompare(b.card.id)).slice(0,10).map(row=>row.card);
-  item.recalls.push({kind:'title',keywords,count:addGroup('title',event.content_id||event.id||event.title,event,ranked,{keywords})});
+ for(const group of planned){
+  const count=group.kind==='tag'
+   ?take(group,deterministic(pool.tagCards.get(group.key)||[],seed_sha256,`tag:${group.key}`))
+   :take(group,pool.search.map(({card,title,summary})=>({card,score:group.row.keywords.reduce((score,term)=>score+(title.has(term)?2:summary.has(term)?1:0),0)})).filter(row=>row.score>0).sort((a,b)=>b.score-a.score||a.card.id.localeCompare(b.card.id)).map(row=>row.card),{keywords:group.row.keywords});
+  recallOf.set(group,{kind:group.kind,key:group.kind==='tag'?group.key:undefined,keywords:group.kind==='title'?group.row.keywords:undefined,count});
  }
- if(selected.size<count)addGroup('random_fill','all_unseen',{id:null},deterministic(pool.cards.filter(card=>!seen.has(card.content_id)),seed_sha256,'fill'));
- assert.equal(selected.size,count,`fewer than ${count} unseen research candidates`);
+ for(const row of prepared){
+  const recalls=[];
+  for(const tag of row.usable){
+   const group=planned.find(item=>item.kind==='tag'&&item.key===tag);
+   if(!group)recalls.push({kind:'tag',key:tag,count:0});
+   else if(group.row!==row)recalls.push({kind:'tag',key:tag,count:0,already_counted:true});
+   else recalls.push({kind:'tag',key:tag,count:recallOf.get(group).count});
+  }
+  const title=planned.find(item=>item.kind==='title'&&item.row===row);
+  if(title)recalls.push({kind:'title',keywords:row.keywords,count:recallOf.get(title).count});
+  basisPositives.push({evidence_id:row.event.id||null,title:row.source?.card.title||row.event.title||'',action:row.event.type==='open'?'open':row.event.value,event_time:row.event.event_time||row.event.available_at||null,match:row.located.match,tags:row.usable,keywords:row.usable.length&&recalls.some(item=>item.kind==='tag'&&(item.count||item.already_counted))?[]:row.keywords,recalls});
+ }
  const cards=[...selected.values()],candidate_set_sha256=sha(cards.map(card=>card.content_id));
  const {path:archive_path,manifest_path,...publicLineage}=pool.lineage;void archive_path;void manifest_path;
  return {cards,candidate_ids:cards.map(card=>card.id),candidate_set_sha256,seed_sha256,sampler_version:RESEARCH_SAMPLER_VERSION,
@@ -155,5 +193,5 @@ export function publicCandidateBasis(selection){
  const groups=selection?.audit?.groups||[],total=kind=>groups.filter(group=>group.kind===kind).reduce((sum,group)=>sum+group.candidate_ids.length,0);
  const recall=item=>Object.fromEntries(Object.entries(item).filter(([key,value])=>key!=='already_counted'||value));
  return {positives:(selection?.audit?.positives||[]).map(item=>({evidence_id:item.evidence_id,title:item.title,action:item.action,event_time:item.event_time,match:item.match,tags:[...item.tags],keywords:[...item.keywords],recalls:item.recalls.map(recall)})),
-  tag_recall_total:total('tag'),title_recall_total:total('title'),random_fill_count:total('random_fill'),candidate_set_sha256:selection.candidate_set_sha256,sampler_version:selection.sampler_version};
+  tag_recall_total:total('tag'),title_recall_total:total('title'),random_fill_count:total('random_fill'),candidate_count:selection?.candidate_ids?.length||0,candidate_ceiling:RESEARCH_CANDIDATE_CEILING,candidate_set_sha256:selection.candidate_set_sha256,sampler_version:selection.sampler_version};
 }
