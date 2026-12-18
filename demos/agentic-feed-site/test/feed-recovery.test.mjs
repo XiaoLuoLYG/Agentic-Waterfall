@@ -34,10 +34,23 @@ test('sources are spaced through the whole slate and split across columns',async
  const run=sources=>{let last=null,n=0,max=0;for(const source of sources){if(source===last)n++;else{max=Math.max(max,n);last=source;n=1;}}return Math.max(max,n);};
  assert.equal(mixed.filter(entry=>entry.source==='zhihu').map(entry=>entry.id).join(','),Array.from({length:10},(_,i)=>'a'+i).join(','));
  assert.ok(run(mixed.map(entry=>entry.source))<=2);
- const columns=spreadAcrossColumns([0,1],ranked);
- assert.equal(columns[0].filter(entry=>entry.source==='zhihu').length,5);
- assert.equal(columns[1].filter(entry=>entry.source==='zhihu').length,5);
- assert.ok(columns.every(column=>run(column.map(entry=>entry.source))<=2));
+ const columns=spreadAcrossColumns([0,1],mixed);
+ assert.deepEqual(columns[0],mixed.filter((_,index)=>index%2===0));
+ assert.deepEqual(columns[1],mixed.filter((_,index)=>index%2===1));
+ assert.ok(Math.abs(columns[0].length-columns[1].length)<=1);
+});
+
+test('cards land on the shorter column one at a time and then alternate',async()=>{
+ const {chooseColumn}=await import('../public/feed-layout.js');
+ const states=[{height:400,n:2},{height:400,n:2}];
+ const columns=states.map(state=>({get offsetHeight(){return state.height;},getClientRects:()=>[{}],querySelectorAll:()=>Array(state.n)}));
+ const sides=[];
+ for(let i=0;i<4;i++){const index=chooseColumn(columns);sides.push(index);states[index].height+=180;states[index].n++;}
+ assert.deepEqual(sides,[0,1,0,1]);
+ states[0].height=2000;states[1].height=200;
+ const catchup=[];
+ for(let i=0;i<3;i++){const index=chooseColumn(columns);catchup.push(index);states[index].height+=180;states[index].n++;}
+ assert.deepEqual(catchup,[1,1,1]);
 });
 
 test('unread priority does not keep adding cards to an already much taller column',async()=>{

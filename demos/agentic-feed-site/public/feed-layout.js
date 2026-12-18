@@ -28,15 +28,8 @@ export function interleaveBySource(items,sourceOf=item=>item?.source||''){
   return slots.filter(item=>item!==undefined);
 }
 
-export function spreadAcrossColumns(columns,tokens,sourceOf=token=>token?.source||''){
-  const groups=[],index=new Map();
-  for(const token of tokens){
-    const source=sourceOf(token)||'';
-    let bucket=index.get(source);
-    if(!bucket){bucket=[];groups.push(bucket);index.set(source,bucket);}
-    bucket.push(token);
-  }
+export function spreadAcrossColumns(columns,tokens){
   const buckets=columns.map(()=>[]);
-  groups.forEach(bucket=>bucket.forEach((token,i)=>buckets[i%columns.length].push(token)));
-  return buckets.map(bucket=>interleaveBySource(bucket,sourceOf));
+  for(let i=0;i<tokens.length;i++)buckets[i%columns.length].push(tokens[i]);
+  return buckets;
 }
