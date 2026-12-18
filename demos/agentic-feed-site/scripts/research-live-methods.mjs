@@ -187,12 +187,18 @@ export function createResearchRunner({researchRoot,config={},sourceConfig,catalo
      for(const [,id,body] of instructions){const source=body.match(/^- Platform:\s*(.*?)\s*$/m)?.[1],mode=body.match(/^- Mode:\s*(.*?)\s*$/m)?.[1]||'search',query=body.match(/^- Query:\s*(.*?)\s*$/m)?.[1]||'';search_results.push({instruction_id:id,target_column_id:body.match(/^- Target-Column-Id:\s*(.*?)\s*$/m)?.[1]||null,response:await (canSearchPool?searchFrozenPool:acquire)(source,{mode,query})});}
      const curated=await model('curate',{state,plan_md:plan.plan_md,...(search_results.length?{candidates:indexed(),search_results}:shared?{candidates:indexed()}:{search_results}),output_contract:{sections:'author display-data.json; preserve Display Plan section order and card order; every card href must exactly match a supplied candidate or retrieved URL'}},read('clawrec/source-snapshot/clawrec-curating-display-data/SKILL.md'));
      if(!Array.isArray(curated.sections)||!curated.sections.length||curated.sections.some(section=>!Array.isArray(section.cards)||!section.cards.length))throw Error('invalid ClawRec display sections');
-     ordered=curated.sections.flatMap(section=>section.cards).map(card=>{
-      if(!card||['title','source','href','summary'].some(key=>typeof card[key]!=='string'||!card[key].trim()))throw Error('invalid ClawRec display card');
-      const matches=[...acquired.values()].filter(item=>item.url===card.href);if(matches.length!==1)throw Error('unacquired or ambiguous ClawRec display URL');return matches[0].id;
-     });
+     const displayFields=['title','source','href','summary'],dropped=[];
+     ordered=[];
+     for(const [position,card] of curated.sections.flatMap(section=>section.cards).entries()){
+      const missing=displayFields.filter(key=>!card||typeof card[key]!=='string'||!card[key].trim());
+      if(missing.length){dropped.push({position:position+1,missing});continue;}
+      const matches=[...acquired.values()].filter(item=>item.url===card.href);if(matches.length!==1)throw Error('unacquired or ambiguous ClawRec display URL');
+      ordered.push(matches[0].id);
+     }
      const distinct=new Set(),duplicates=[];for(const itemId of ordered){if(distinct.has(itemId))duplicates.push(itemId);else distinct.add(itemId);}
-     if(duplicates.length)result.adapter_normalizations={duplicate_display_item_ids:duplicates,policy:'first occurrence in author section/card order'};ordered=[...distinct];
+     ordered=[...distinct];
+     if(duplicates.length||dropped.length)result.adapter_normalizations={...(dropped.length?{dropped_display_cards:dropped}:{}),...(duplicates.length?{duplicate_display_item_ids:duplicates}:{}),policy:[duplicates.length?'first occurrence in author section/card order':'',dropped.length?'omit cards missing title, source, href, or summary':''].filter(Boolean).join('; ')};
+     if(ordered.length<Math.min(5,slateLimit))throw Error(`ClawRec display delivered fewer than ${Math.min(5,slateLimit)} acquired cards`);
      nextState={state,event_ids:evidence.map(x=>x.id)};
     }else if(method==='generic-agent'){
      let state=prior?.state??null;const searches=[];

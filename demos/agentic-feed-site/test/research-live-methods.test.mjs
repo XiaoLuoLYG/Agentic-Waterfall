@@ -357,6 +357,22 @@ test('ClawRec cannot convert an unacquired display URL into a recommendation',as
  const result=await run({snapshot:snapshot(),session:{session_id:'s'},userId:'u',data_origin:'test_only'});const claw=result.methods.find(x=>x.method_id==='clawrec');assert.equal(claw.status,'failed');assert.equal(claw.slate.length,0);assert.match(claw.error,/unacquired.*URL/);
 });
 
+test('ClawRec omits a display card missing a required field and keeps the remaining author order',async()=>{
+ const base=await setup();const card=i=>({title:cards[i].title,source:'知乎',href:cards[i].url,summary:cards[i].summary});
+ const {run}=await setup({modelCall:async request=>JSON.parse(request.messages.at(-1).content).stage==='curate'?receipt({sections:[{cards:[card(4),{title:cards[0].title,source:'知乎',href:cards[0].url},card(3),card(1),card(2),card(5)]}]}):base.modelCall(request)});
+ const result=await run({snapshot:snapshot(),session:{session_id:'s'},userId:'u',data_origin:'test_only'});const claw=result.methods.find(x=>x.method_id==='clawrec');
+ assert.equal(claw.status,'submitted');assert.deepEqual(claw.slate.map(x=>x.id),[4,3,1,2,5].map(i=>cards[i].id));
+ assert.deepEqual(claw.adapter_normalizations,{dropped_display_cards:[{position:2,missing:['summary']}],policy:'omit cards missing title, source, href, or summary'});
+});
+
+test('ClawRec stays failed when fewer than five acquired cards remain after omitting incomplete cards',async()=>{
+ const base=await setup();const card=i=>({title:cards[i].title,source:'知乎',href:cards[i].url,summary:cards[i].summary});
+ const {run}=await setup({modelCall:async request=>JSON.parse(request.messages.at(-1).content).stage==='curate'?receipt({sections:[{cards:[card(4),{title:' ',source:'知乎',href:cards[0].url,summary:cards[0].summary},card(3),card(1),card(2)]}]}):base.modelCall(request)});
+ const result=await run({snapshot:snapshot(),session:{session_id:'s'},userId:'u',data_origin:'test_only'});const claw=result.methods.find(x=>x.method_id==='clawrec');
+ assert.equal(claw.status,'failed');assert.equal(claw.slate.length,0);assert.match(claw.error,/fewer than 5 acquired cards/);
+ assert.deepEqual(claw.adapter_normalizations,{dropped_display_cards:[{position:2,missing:['title']}],policy:'omit cards missing title, source, href, or summary'});
+});
+
 test('generic Agent can preserve its own structured JSON memory across retrieval and delivery',async()=>{
  const {run}=await setup({modelCall:async request=>{const d=JSON.parse(request.messages.at(-1).content);if(d.stage!=='generic-agent')throw Error('unrelated method');return receipt(d.input.search_results.length?{state:{interests:['camera'],seen:8},ordered_indices:[1,2,3,4,5]}:{state:{interests:['camera']},queries:[{source:'zhihu',mode:'search',query:'camera'}],ordered_indices:[]});}});
  const result=await run({snapshot:snapshot(),session:{session_id:'s'},userId:'u',data_origin:'test_only'});const generic=result.methods.find(x=>x.method_id==='generic-agent');assert.equal(generic.status,'submitted');assert.equal(generic.slate.length,5);
