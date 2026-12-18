@@ -34,6 +34,7 @@ export RESEARCH_TOKEN="$(openssl rand -hex 32)"
 OPENAI_API_KEY="$WATERFALL_API_KEY" \
 MODEL_CONFIG_FILE="$HOME/waterfall-model.json" \
 WATERFALL_RESEARCH_ROOT="$PWD/../../methods/agentic-waterfall" \
+WATERFALL_RESEARCH_CONTENT_POOL="/absolute/path/to/content-pools/combined.jsonl.gz" \
 RESEARCH_DATA_DIR="$HOME/waterfall-research-data" \
 node scripts/research-service.mjs
 ```
@@ -46,6 +47,6 @@ RESEARCH_BACKEND_URL=http://127.0.0.1:4192 \
 node scripts/local-demo.mjs
 ```
 
-The service keeps its jobs and full method records in `RESEARCH_DATA_DIR`. The demo stores accounts, sessions, and export files in its own data directory. Research runs call the configured model and content sources. The sample catalog works without this service.
+The service keeps its jobs and full method records in `RESEARCH_DATA_DIR`. The demo stores accounts, sessions, and export files in its own data directory. At each research checkpoint the service verifies the frozen content archive, builds one deterministic 200-card pool from prior opens, likes, and saves, and gives that same pool to all five methods. Methods cannot retrieve outside it. The sample catalog works without this service.
 
 The local server binds to loopback. The hosted app uses the Cloudflare Worker, D1 and R2. See [hosted setup](WATERFALL.md) for the hosting-specific environment. Keep model keys and real account exports outside Git.

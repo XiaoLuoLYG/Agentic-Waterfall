@@ -5,9 +5,10 @@ import {pathToFileURL} from 'node:url';
 import {createHash,randomUUID,timingSafeEqual} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {createResearchRunner} from './research-live-methods.mjs';
+import {publicCandidateBasis,readResearchContentPool,selectResearchCandidates} from '../lib/waterfall/research-candidate-pool.mjs';
+import {RESEARCH_METHODS,ONLINE_METHODS,validResearchMethods,sameResearchMethods,validResearchCandidateIds} from '../lib/waterfall/research-methods.mjs';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-import {RESEARCH_METHODS,ONLINE_METHODS,validResearchMethods,sameResearchMethods} from '../lib/waterfall/research-methods.mjs';
 const methodIds=RESEARCH_METHODS;
 const sha=value=>createHash('sha256').update(typeof value==='string'||Buffer.isBuffer(value)?value:JSON.stringify(value)).digest('hex');
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
@@ -53,7 +54,7 @@ function costs(method){
  return out;
 }
 function summary(result){
- const fields=['data_origin','runtime','network_sources','training','catalog_sha256','catalog_count','active_sources','unavailable_sources','source_sha256','method_state_scope','method_protocols','method_ids','method_scheduling'];
+ const fields=['data_origin','runtime','network_sources','training','catalog_sha256','catalog_count','active_sources','unavailable_sources','source_sha256','method_state_scope','method_protocols','method_ids','method_scheduling','candidate_pool','candidate_ids','candidate_audit'];
  const methods=result.methods.map(method=>({method_id:method.method_id,status:method.status,method_version:method.method_version,implementation:method.implementation,runtime_source_sha256:method.runtime_source_sha256,protocol:method.protocol,adapter_protocol:method.adapter_protocol,resources:method.resources,...(method.error?{error:method.error}:{}),slate:method.slate.slice(0,5),costs:costs(method)}));
  const total={model_calls:0,input_tokens:0,output_tokens:0,total_tokens:0,usage_missing_calls:0,reported_cost_usd:null};for(const method of methods){for(const key of ['model_calls','input_tokens','output_tokens','total_tokens','usage_missing_calls'])total[key]+=method.costs[key];if(method.costs.reported_cost_usd!==null)total.reported_cost_usd=(total.reported_cost_usd||0)+method.costs.reported_cost_usd;}
  return {run_id:result.run_id,artifact_version:result.artifact_version,data_origin:result.data_origin,methods,environment:Object.fromEntries(fields.filter(key=>result.environment?.[key]!==undefined).map(key=>[key,result.environment[key]])),costs:total};
@@ -62,17 +63,34 @@ function validateRequest(input){
  if(!input||!uuid.test(input.job_id)||!uuid.test(input.user_id)||!uuid.test(input.session_id)||!['human','synthetic','test_only'].includes(input.data_origin)||!input.snapshot||!Array.isArray(input.history)||input.mode!==undefined&&!['rating','blind'].includes(input.mode)||input.context_hash!==undefined&&!/^[a-f0-9]{64}$/i.test(input.context_hash))throw fail('invalid research job input');
  if(input.method_ids!==undefined&&!validResearchMethods(input.method_ids))throw fail('invalid method roster');
  if(input.data_origin==='human'&&input.snapshot.qa_environment?.data_origin==='test_only')throw fail('research origin mismatch');
- const allowed=['job_id','user_id','session_id','snapshot','history','data_origin','mode','context_hash','method_ids'];if(Object.keys(input).some(key=>!allowed.includes(key)))throw fail('unsupported research job fields');
+ if(input.frozen_candidates!==undefined){const frozen=input.frozen_candidates,ids=frozen?.candidate_ids;if(!frozen||typeof frozen!=='object'||Object.keys(frozen).some(key=>!['candidate_ids','candidate_set_sha256'].includes(key))||!validResearchCandidateIds(ids)||!/^[a-f0-9]{64}$/i.test(frozen.candidate_set_sha256))throw fail('invalid frozen candidates');}
+ const allowed=['job_id','user_id','session_id','snapshot','history','data_origin','mode','context_hash','method_ids','frozen_candidates'];if(Object.keys(input).some(key=>!allowed.includes(key)))throw fail('unsupported research job fields');
+ return input;
+}
+function validateDiscover(input){
+ if(!input||!uuid.test(input.user_id)||!uuid.test(input.session_id)||!ONLINE_METHODS.includes(input.method_id)||!['human','synthetic','test_only'].includes(input.data_origin)||!input.snapshot||!Array.isArray(input.history)||input.context_hash!==undefined&&!/^[a-f0-9]{64}$/i.test(input.context_hash))throw fail('invalid discovery request');
+ if(input.excluded_ids!==undefined&&(!Array.isArray(input.excluded_ids)||input.excluded_ids.length>300||input.excluded_ids.some(id=>typeof id!=='string'||!id||id.length>100)))throw fail('invalid discovery exclusions');
+ if(input.slate_limit!==undefined&&(!Number.isInteger(input.slate_limit)||input.slate_limit<1||input.slate_limit>30))throw fail('invalid discovery slate size');
+ if(input.data_origin==='human'&&input.snapshot.qa_environment?.data_origin==='test_only')throw fail('research origin mismatch');
+ const allowed=['user_id','session_id','method_id','snapshot','history','data_origin','context_hash','excluded_ids','slate_limit'];
+ if(Object.keys(input).some(key=>!allowed.includes(key)))throw fail('unsupported discovery fields');
+ return input;
+}
+function validatePreview(input){
+ if(!input||!uuid.test(input.user_id)||!/^[a-f0-9]{64}$/i.test(input.context_hash)||!input.public_input||typeof input.public_input!=='object'||Array.isArray(input.public_input)||!Array.isArray(input.public_input.evidence))throw fail('invalid candidate preview');
+ if(Object.keys(input).some(key=>!['user_id','context_hash','public_input'].includes(key)))throw fail('unsupported candidate preview fields');
  return input;
 }
 
-export async function createResearchService({dataDir,token,runner,researchRoot,config={},sourceConfig={}}={}){
+export async function createResearchService({dataDir,token,runner,researchRoot,config={},sourceConfig={},candidatePool,contentPoolPath}={}){
  if(typeof token!=='string'||token.length<32)throw Error('research service token required');if(!dataDir)throw Error('research service data directory required');
  const root=resolve(dataDir);privateDirectory(root);const jobsDir=resolve(root,'jobs'),archives=resolve(root,'archives');privateDirectory(jobsDir);privateDirectory(archives);
  const stateStore=createResearchStateStore(root),unlock=lockData(root);
  const jobs=new Map(),queue=[];let closed=false,fatal=null,scheduled=false,draining=Promise.resolve();
  const archive=entry=>appendArchive(archives,entry);
- try{runner||=createResearchRunner({researchRoot,config,sourceConfig,archive,stateStore,methodIds:ONLINE_METHODS});}catch(error){unlock();throw error;}
+ try{
+  if(!runner){candidatePool||=readResearchContentPool(contentPoolPath);runner=createResearchRunner({researchRoot,config,sourceConfig,candidatePool,archive,stateStore,methodIds:ONLINE_METHODS});}
+ }catch(error){unlock();throw error;}
  const file=(id,name)=>resolve(jobsDir,id,name),save=job=>{writePrivate(file(job.job_id,'job.json'),job);jobs.set(job.job_id,job);};
  const orphan=id=>{const input=validateRequest(readPrivate(file(id,'input.json')));if(input.job_id!==id)throw Error('persisted research input identity invalid');const job={job_id:id,user_id:input.user_id,session_id:input.session_id,data_origin:input.data_origin,mode:input.mode,context_hash:input.context_hash,request_hash:sha(canonical(input)),status:'interrupted',error:'incomplete_job_record_no_automatic_retry',updated_at:new Date().toISOString()};save(job);return job;};
  const view=job=>Object.fromEntries(['job_id','user_id','session_id','data_origin','mode','context_hash','status','error','summary','artifact'].filter(key=>job[key]!==undefined).map(key=>[key,job[key]]));
@@ -87,7 +105,7 @@ export async function createResearchService({dataDir,token,runner,researchRoot,c
   let job=jobs.get(id);save({...job,status:'running',updated_at:new Date().toISOString()});job=jobs.get(id);
   try{
    const input=readPrivate(file(id,'input.json'));
-   const result=await runner({snapshot:input.snapshot,history:input.history,session:{session_id:input.session_id,user_id:input.user_id,record_kind:input.data_origin==='human'?'human':'synthetic',data_origin:input.data_origin},userId:input.user_id,job_id:id,data_origin:input.data_origin});
+   const result=await runner({snapshot:input.snapshot,history:input.history,session:{session_id:input.session_id,user_id:input.user_id,record_kind:input.data_origin==='human'?'human':'synthetic',data_origin:input.data_origin},userId:input.user_id,job_id:id,data_origin:input.data_origin,context_hash:input.context_hash,frozen_candidates:input.frozen_candidates});
    if(!result||result.data_origin!==job.data_origin||!Array.isArray(result.methods)||!sameResearchMethods(result.methods.map(method=>method.method_id),input.method_ids||runner.info?.methods||methodIds)||result.methods.some(method=>!methodIds.includes(method.method_id)||!['submitted','failed','not_applicable'].includes(method.status)||!Array.isArray(method.slate)))throw Error('invalid participating-method research result');
    const artifactResult={...result,run_id:result.run_id||id,artifact_version:'awf-research-artifact/1'},compressed=gzipSync(Buffer.from(JSON.stringify(artifactResult))),small=summary(artifactResult);if(Buffer.byteLength(JSON.stringify(small))>750000)throw Error('research summary too large');
    writePrivate(file(id,'artifact.json.gz'),compressed);save({...job,status:'succeeded',summary:small,artifact:{encoding:'gzip',sha256:sha(compressed),size:compressed.length},updated_at:new Date().toISOString()});
@@ -104,11 +122,36 @@ export async function createResearchService({dataDir,token,runner,researchRoot,c
    if(!timingSafeEqual(Buffer.from(sha(request.headers.get('authorization')||''),'hex'),Buffer.from(sha('Bearer '+token),'hex')))return send(401,{error:'unauthorized'});
    try{
     const path=new URL(request.url).pathname;
-    if(request.method==='GET'&&path==='/v1/info')return send(200,{...runner.info,ready:!closed&&!fatal,protocol:'awf-research-compute/1',methods:runner.info?.methods||methodIds,sources:runner.info?.sources||[],model:runner.info?.model||config.model||null,serial_execution:true,artifact_encoding:'gzip',...(fatal?{error:'research_storage_unavailable'}:{})});
+    async function readJson(){let bytes=0;const chunks=[];const reader=request.body?.getReader();if(!reader)throw fail('request body required');try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>2097152)throw fail('research input too large',413);chunks.push(Buffer.from(value));}}finally{reader.releaseLock();}try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw fail('invalid JSON');}}
+    if(request.method==='GET'&&path==='/v1/info')return send(200,{...runner.info,ready:!closed&&!fatal,protocol:'awf-research-compute/1',methods:runner.info?.methods||methodIds,sources:runner.info?.sources||[],model:config.key?(runner.info?.model||config.model||null):null,serial_execution:true,artifact_encoding:'gzip',...(fatal?{error:'research_storage_unavailable'}:{})});
+    if(request.method==='POST'&&path==='/v1/model'){
+     if(closed||fatal)throw fail('research service unavailable',503);
+     if(queue.length||scheduled)throw fail('research job in progress',409);
+     const input=await readJson();
+     if(input?.enabled===false){config.key='';return send(200,{model:null});}
+     if(!input||typeof input.key!=='string'||input.key.length<8||/[\r\n]/.test(input.key)||typeof input.model!=='string'||!input.model.trim()||input.model.length>200)throw fail('invalid model configuration',400);
+     let endpoint;try{endpoint=new URL(input.endpoint);}catch{throw fail('invalid model configuration',400);}
+     if(endpoint.protocol!=='https:'||!endpoint.pathname.endsWith('/chat/completions')||endpoint.username||endpoint.password||endpoint.search||endpoint.hash)throw fail('invalid model configuration',400);
+     const next={...config,key:input.key,endpoint:endpoint.href,model:input.model.trim(),timeoutMs:Number.isInteger(input.timeoutMs)?input.timeoutMs:config.timeoutMs,requestParameters:input.requestParameters&&typeof input.requestParameters==='object'?input.requestParameters:config.requestParameters};
+     const nextRunner=createResearchRunner({researchRoot,config:next,sourceConfig,candidatePool,archive,stateStore,methodIds:ONLINE_METHODS});
+     config=next;runner=nextRunner;
+     return send(200,{model:config.model});
+    }
+    if(request.method==='POST'&&path==='/v1/candidates/preview'){
+     if(closed||fatal)throw fail('research service unavailable',503);if(!candidatePool)throw fail('candidate pool unavailable',409);
+     const input=validatePreview(await readJson()),selection=selectResearchCandidates(candidatePool,{user_id:input.user_id,context_hash:input.context_hash,public_input:input.public_input}),basis=publicCandidateBasis(selection);
+     return send(200,{candidate_set_sha256:selection.candidate_set_sha256,seed_sha256:selection.seed_sha256,sampler_version:selection.sampler_version,candidate_ids:selection.candidate_ids,basis});
+    }
+    if(request.method==='POST'&&path==='/v1/discover'){
+     if(closed||fatal||!runner.discover)throw fail('research service unavailable',503);
+     const input=validateDiscover(await readJson());
+     const found=await runner.discover({snapshot:input.snapshot,history:input.history,session:{session_id:input.session_id,user_id:input.user_id,record_kind:input.data_origin==='human'?'human':'synthetic'},userId:input.user_id,data_origin:input.data_origin,context_hash:input.context_hash,only_method:input.method_id,excluded_ids:input.excluded_ids,slate_limit:input.slate_limit});
+     if(!found||found.method_id!==input.method_id||!['submitted','failed','not_applicable'].includes(found.status)||!Array.isArray(found.slate))throw fail('discovery result invalid',502);
+     return send(200,{method_id:found.method_id,status:found.status,error:found.error||null,slate:found.slate});
+    }
     if(request.method==='POST'&&path==='/v1/jobs'){
      if(closed||fatal)throw fail('research service unavailable',503);
-     let bytes=0;const chunks=[];const reader=request.body?.getReader();if(!reader)throw fail('request body required');try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>2097152)throw fail('research input too large',413);chunks.push(Buffer.from(value));}}finally{reader.releaseLock();}
-     let input;try{input=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw fail('invalid JSON');}validateRequest(input);const digest=sha(canonical(input)),old=jobs.get(input.job_id)||(existsSync(file(input.job_id,'input.json'))?orphan(input.job_id):null);
+     const input=validateRequest(await readJson());const digest=sha(canonical(input)),old=jobs.get(input.job_id)||(existsSync(file(input.job_id,'input.json'))?orphan(input.job_id):null);
      if(old){if(old.request_hash!==digest)throw fail('job identity already bound to another request',409);return send(200,view(old));}
      if(input.method_ids&&!sameResearchMethods(input.method_ids,runner.info?.methods||methodIds))throw fail('method roster changed; prepare again',409);
      privateDirectory(resolve(jobsDir,input.job_id));writePrivate(file(input.job_id,'input.json'),input);
@@ -130,7 +173,7 @@ export async function createResearchService({dataDir,token,runner,researchRoot,c
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
  let service;try{
   const {loadConfig}=await import('../lib/waterfall/server.mjs');const {loadSourceConfig}=await import('../lib/waterfall/sources.mjs');const config=loadConfig(process.env);if(config&&process.env.RESEARCH_PYTHON)config.pythonPath=process.env.RESEARCH_PYTHON;if(!config)throw Error('research service requires configured real model');
-  service=await createResearchService({dataDir:process.env.RESEARCH_DATA_DIR,token:process.env.RESEARCH_TOKEN,researchRoot:process.env.WATERFALL_RESEARCH_ROOT,config,sourceConfig:loadSourceConfig(config.sourceConfigPath)});
+  service=await createResearchService({dataDir:process.env.RESEARCH_DATA_DIR,token:process.env.RESEARCH_TOKEN,researchRoot:process.env.WATERFALL_RESEARCH_ROOT,contentPoolPath:process.env.WATERFALL_RESEARCH_CONTENT_POOL,config,sourceConfig:loadSourceConfig(config.sourceConfigPath)});
   const port=Number(process.env.RESEARCH_PORT||4192);if(!Number.isInteger(port)||port<1||port>65535)throw Error('research port invalid');
   const server=createServer(async(req,res)=>{try{const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>2097152){res.writeHead(413);res.end();return;}chunks.push(chunk);}const response=await service.handler(new Request(`http://127.0.0.1:${port}${req.url}`,{method:req.method,headers:req.headers,...(chunks.length?{body:Buffer.concat(chunks)}:{})}));res.writeHead(response.status,Object.fromEntries(response.headers));res.end(Buffer.from(await response.arrayBuffer()));}catch{res.writeHead(500);res.end();}});
   await new Promise((accept,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',accept);});console.log(JSON.stringify({port,model:config.model,protocol:'awf-research-compute/1'}));

@@ -57,16 +57,32 @@ export async function startSession(store, input, user = null, previousState = nu
   await store.record('collection_profile',sessionId,{track:'evaluation_private',annotation_policy:'evaluation_only',collection_profile:persona,state});return s;
 }
 
-export function inputSnapshot(store, sessionId, command, settings = null, availableSources = null, pending = null, renderedIds = []) {
+export function inputSnapshot(store, sessionId, command, settings = null, availableSources = null, pending = null, renderedIds = [], feedbackBefore = null) {
   const state = structuredClone(store.state(sessionId));
   // Evaluation labels and alternative-slate exposures never become controller input.
   const owner = store.session(sessionId).user_id;
   const sessionIds = owner ? new Set(store.rows.filter(r => r.kind === 'session' && r.user_id === owner).map(r => r.session_id)) : new Set([sessionId]);
-  const events = store.rows.filter(r => sessionIds.has(r.session_id) && r.track === 'feed' && ['feedback', 'exposure', 'open', 'return'].includes(r.kind) && (r.kind !== 'exposure' || r.phase === 'end'));
+  const feedbackCutoff = feedbackBefore ? Date.parse(feedbackBefore) : NaN;
+  const events = store.rows.filter(r => {
+    if (!sessionIds.has(r.session_id) || r.track !== 'feed' || !['feedback', 'exposure', 'open', 'return'].includes(r.kind) || (r.kind === 'exposure' && r.phase !== 'end')) return false;
+    if (r.kind !== 'feedback' || !Number.isFinite(feedbackCutoff)) return true;
+    const at = Date.parse(r.event_time || r.available_at);
+    return !Number.isFinite(at) || at <= feedbackCutoff;
+  });
   const actions = events.filter(r => r.kind !== 'exposure').slice(-30);
   const exposures = events.filter(r => r.kind === 'exposure').slice(-(60 - actions.length));
-  const history = [...actions, ...exposures].sort((a, b) => a.sequence - b.sequence).map(r => ({ id: r.id, type: r.kind, value: r.value, text: r.text, content_id: r.content_id, content_hash: r.content_hash, reference_id: r.reference_id, exposure_id: r.exposure_id, position: r.position, session_id: r.session_id, simulated: r.simulated, title: r.title, topic: r.topic, source: r.source, visible_ms: r.visible_ms, event_time: r.event_time, available_at: r.available_at }));
-  const recentCommands = store.rows.filter(r => sessionIds.has(r.session_id) && r.kind === 'input' && r.track === 'feed' && r.input_snapshot?.command?.trim()).slice(-8).map(r => {const command=store.rows.find(event=>event.kind==='command'&&event.id===r.input_snapshot.command_event_id);return {id:r.input_snapshot.command_event_id||r.input_snapshot.id,command:r.input_snapshot.command,available_at:command?.available_at||r.available_at};});
+  const history = [...actions, ...exposures].sort((a, b) => a.sequence - b.sequence).map(r => ({ id: r.id, type: r.kind, value: r.value, text: r.text, content_id: r.content_id, content_hash: r.content_hash, reference_id: r.reference_id, exposure_id: r.exposure_id, position: r.position, session_id: r.session_id, simulated: r.simulated, title: r.title, topic: r.topic, source: r.source, ...(Array.isArray(r.tags)&&r.tags.length?{tags:r.tags}:{}), visible_ms: r.visible_ms, event_time: r.event_time, available_at: r.available_at }));
+  const recentCommands = [];
+  const seenCommands = new Set();
+  for (const row of store.rows.filter(r => sessionIds.has(r.session_id) && r.kind === 'input' && r.track === 'feed' && r.input_snapshot?.command?.trim()).slice(-8)) {
+    const text = row.input_snapshot.command;
+    const linked = store.rows.find(event => event.kind === 'command' && event.id === row.input_snapshot.command_event_id);
+    const copied = linked || store.rows.findLast(event => sessionIds.has(event.session_id) && event.kind === 'command' && event.text === text && Date.parse(event.available_at || event.event_time || 0) <= Date.parse(row.available_at || 0));
+    const commandId = copied?.id || row.input_snapshot.command_event_id || row.input_snapshot.id;
+    if (seenCommands.has(commandId)) continue;
+    seenCommands.add(commandId);
+    recentCommands.push({ id: commandId, command: text, available_at: copied?.available_at || row.available_at });
+  }
   const lastRun = store.rows.findLast(r => r.session_id === sessionId && r.kind === 'run');
   if (settings) state.interests = settings.interests;
   const eligible = item => (!availableSources || availableSources.some(s => s.id === item.source)) && (!settings || ((!settings.sources.length || settings.sources.includes(item.source)) && settings.contentTypes.includes(item.modality)));
@@ -162,22 +178,23 @@ export function applyUpdates(state, actions, snapshotId) {
   return next;
 }
 
-export function ruleRank(snapshot, policy, candidates, nextState) {
+export function ruleRank(snapshot, policy, candidates, nextState, limit = 6) {
   const joint = policy === 'joint-v1';
   const complete = boughtComputer(snapshot.command) || (joint && nextState.entries.some(e => e.target === 'goal' && e.topic === '电脑购买' && e.value === 'completed'));
   const ranked = candidates.map((c, i) => {
     let score = candidates.length - i;
-    if (snapshot.command.includes(c.topic)) score += 30;
-    if (joint && snapshot.state.interests.includes(c.topic)) score += 12;
-    if (joint && `${snapshot.state.profile} ${snapshot.state.memory} ${snapshot.state.context}`.includes(c.topic)) score += 16;
-    if (joint) for (const b of snapshot.behavior) {
+    if (c.topic && snapshot.command.includes(c.topic)) score += 30;
+    if (joint && c.topic && snapshot.state.interests.includes(c.topic)) score += 12;
+    if (joint && c.topic && `${snapshot.state.profile} ${snapshot.state.memory} ${snapshot.state.context}`.includes(c.topic)) score += 16;
+    if (joint && c.topic) for (const b of snapshot.behavior) {
       if (b.topic === c.topic && b.type === 'feedback') score += b.value === 'like' ? 8 : b.value === 'dislike' ? -6 : 2;
       if (b.topic === c.topic && b.type === 'exposure') score += Math.min(2, (b.visible_ms || 0) / 30000);
     }
     if (complete && c.topic === '电脑') score += c.intent === 'buy' ? -100 : 60;
     return { c, score };
   }).sort((a, b) => b.score - a.score);
-  return { actions: [{ type: 'recommend', candidate_ids: ranked.slice(0, 6).map(x => x.c.id), reason: joint ? '规则演示：综合本轮指令、主题兴趣、已记录行为及目标状态排序。' : '规则演示：只使用本轮指令与候选顺序排序。' }] };
+  const count = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 1000, ranked.length) : 6;
+  return { actions: [{ type: 'recommend', candidate_ids: ranked.slice(0, count).map(x => x.c.id), reason: joint ? '规则演示：综合本轮指令、主题兴趣、已记录行为及目标状态排序。' : '规则演示：只使用本轮指令与候选顺序排序。' }] };
 }
 
 async function readJSON(url) {

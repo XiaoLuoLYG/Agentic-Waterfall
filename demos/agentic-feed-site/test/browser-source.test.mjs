@@ -30,6 +30,16 @@ test('browser queries Apple with the requested term and sends only bounded podca
  let address;const rows=await fetchApplePodcasts('自然',async url=>{address=new URL(url);return Response.json({results:[{collectionId:123,collectionName:'Nature',collectionViewUrl:'https://podcasts.apple.com/us/podcast/nature/id123',unrelated_private:'omit'}]})});
  assert.equal(address.hostname,'itunes.apple.com');assert.equal(address.searchParams.get('term'),'自然');assert.equal(address.searchParams.get('country'),'CN');assert.equal(rows[0].collectionName,'Nature');assert.equal('unrelated_private' in rows[0],false);
 });
+test('Bilibili search keeps provider tags without changing the card identity',async t=>{
+ const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original});
+ globalThis.fetch=async()=>Response.json({code:0,data:{result:[{result_type:'video',data:[{bvid:'BV1xx411c7mD',title:'夜宵',description:'简介',tag:'美食vlog,泡面,https://example.com/tag',pic:'https://i0.hdslb.com/a.jpg',author:'作者',pubdate:1700000000,duration:'120'}]}]}});
+ const result=await acquireSource({source:'bilibili',query:'夜宵',mode:'search',modality:'video'},{providers:{},allowed:{}});
+ assert.equal(result.status,'ok');assert.deepEqual(result.items[0].tags,['美食vlog','泡面']);assert.equal(result.items[0].content_hash.length,64);
+ const plain=await acquireSource({source:'bilibili',query:'夜宵',mode:'search',modality:'video'},{providers:{},allowed:{}});
+ globalThis.fetch=async()=>Response.json({code:0,data:{result:[{result_type:'video',data:[{bvid:'BV1xx411c7mD',title:'夜宵',description:'简介',pic:'https://i0.hdslb.com/a.jpg',author:'作者',pubdate:1700000000,duration:'120'}]}]}});
+ const without=await acquireSource({source:'bilibili',query:'夜宵',mode:'search',modality:'video'},{providers:{},allowed:{}});
+ assert.equal(without.items[0].tags,undefined);assert.equal(without.items[0].content_hash,result.items[0].content_hash);assert.equal(plain.items[0].content_hash,result.items[0].content_hash);
+});
 test('Bilibili 412 uses the authorized local relay and returns original video content',async t=>{
  const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original});globalThis.fetch=async()=>new Response('',{status:412});let used=0;
  const config={providers:{},allowed:{},bilibiliRelay:true,browserAcquire:async action=>{used++;assert.equal(action.query,'自然');assert.equal(action.page,3);return {results:[{id:'BV1xx411c7mD',title:'自然',summary:'简介',author:'作者'}]}}};
@@ -43,7 +53,7 @@ test('Bilibili relay jobs preserve page and return bounded genuine video fields'
  const db=database();await pendingRelaySources(db);const pending=requestBrowserSource(db,'user-a','session-a',{source:'bilibili',query:'自然',page:4},undefined,{pollMs:5,timeoutMs:1000});await new Promise(resolve=>setTimeout(resolve,10));
  assert.deepEqual(await pendingBrowserSources(db,'user-a','session-a'),[]);const jobs=await pendingRelaySources(db);assert.equal(jobs.length,1);assert.equal(jobs[0].query,'自然');assert.equal(jobs[0].page,4);
  await assert.rejects(()=>completeRelaySource(db,jobs[0].id,[{id:'evil',title:'x'}]),/内容/);
- await completeRelaySource(db,jobs[0].id,[{id:'BV1xx411c7mD',title:'自然',summary:'简介',image:'https://i0.hdslb.com/a.jpg',extra:'drop'}]);const result=await pending;assert.equal(result.results[0].id,'BV1xx411c7mD');assert(!('extra'in result.results[0]));assert.deepEqual(await pendingRelaySources(db),[]);
+ await completeRelaySource(db,jobs[0].id,[{id:'BV1xx411c7mD',title:'自然',summary:'简介',image:'https://i0.hdslb.com/a.jpg',tags:['美食vlog','https://example.com/tag'],extra:'drop'}]);const result=await pending;assert.equal(result.results[0].id,'BV1xx411c7mD');assert.deepEqual(result.results[0].tags,['美食vlog']);assert(!('extra'in result.results[0]));assert.deepEqual(await pendingRelaySources(db),[]);
 });
 test('Bilibili relay does not delay the feed when the Mac relay is offline',async()=>{
  const db=database();await assert.rejects(()=>requestBrowserSource(db,'user-a','session-a',{source:'bilibili',query:'自然',page:1},undefined,{pollMs:5,timeoutMs:1000}),/中转不可用/);

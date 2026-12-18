@@ -36,6 +36,13 @@
       "when": 1793257618592,
       "tag": "0004_open_jubilee",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1793300000000,
+      "tag": "0005_split_operation_lanes",
+      "breakpoints": true
     }
   ]
 }

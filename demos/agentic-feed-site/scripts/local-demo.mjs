@@ -9,6 +9,7 @@ import {handleApi,modelConfig} from '../lib/waterfall/cloud-entry.mjs';
 import {createRemoteResearchBackend} from '../lib/waterfall/research-backend.mjs';
 import {createPrivateObjectStore} from './research-preview.mjs';
 import {hash} from '../lib/waterfall/core.mjs';
+import {readResearchContentPool} from '../lib/waterfall/research-candidate-pool.mjs';
 
 const siteRoot=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.ico':'image/x-icon','.json':'application/json; charset=utf-8'};
@@ -54,7 +55,7 @@ function database(path){
 function configuration(file,override,key){
  if(!file)return null;
  let raw;
- try{const path=resolve(file);if(!lstatSync(path).isFile()||lstatSync(path).isSymbolicLink())throw Error();raw=JSON.parse(readFileSync(path,'utf8'));if(!raw||typeof raw!=='object'||Array.isArray(raw)||!modelConfig({...raw,apiKey:key||raw.apiKey},undefined,override))throw Error();}
+ try{const path=resolve(file);if(!lstatSync(path).isFile()||lstatSync(path).isSymbolicLink())throw Error();raw=JSON.parse(readFileSync(path,'utf8'));const usableKey=key||raw?.apiKey||raw?.accounts?.find(account=>account?.apiKey)?.apiKey;if(!raw||typeof raw!=='object'||Array.isArray(raw)||(usableKey?!modelConfig({...raw,apiKey:usableKey},undefined,override):typeof raw.apiBase!=='string'||!raw.apiBase||!(override||raw.recommendationModelName||raw.modelName)))throw Error();}
  catch{throw Error('Local model/source configuration is unreadable or invalid');}
  return raw;
 }
@@ -62,7 +63,7 @@ function configuration(file,override,key){
 function closeServer(server){return new Promise((accept,reject)=>{if(!server?.listening)return accept();server.close(error=>error?reject(error):accept());server.closeIdleConnections();});}
 
 /** Serves the production API and public files without making startup requests. */
-export async function createLocalDemo({port=Number(process.env.LOCAL_DEMO_PORT||4196),dataDir=process.env.LOCAL_DEMO_DATA_DIR,configFile=process.env.MODEL_CONFIG_FILE,modelOverride=process.env.OPENAI_MODEL,modelKey=process.env.WATERFALL_API_KEY,backend=null,backendUrl=process.env.RESEARCH_BACKEND_URL,backendToken=process.env.RESEARCH_BACKEND_TOKEN}={}){
+export async function createLocalDemo({port=Number(process.env.LOCAL_DEMO_PORT||4196),dataDir=process.env.LOCAL_DEMO_DATA_DIR,configFile=process.env.MODEL_CONFIG_FILE,modelOverride=process.env.OPENAI_MODEL,modelKey=process.env.WATERFALL_API_KEY,backend=null,backendUrl=process.env.RESEARCH_BACKEND_URL,backendToken=process.env.RESEARCH_BACKEND_TOKEN,contentPoolPath=process.env.WATERFALL_RESEARCH_CONTENT_POOL}={}){
  assert(Number.isInteger(port)&&port>=0&&port<=65535,'Invalid LOCAL_DEMO_PORT');
  const raw=configuration(configFile,modelOverride,modelKey),sampleMode=raw===null;
  const dataRoot=resolve(dataDir||resolve(siteRoot,sampleMode?'.sites-runtime/local-demo-sample':'../local-demo-data')),dbPath=resolve(dataRoot,'preview.sqlite');
@@ -76,7 +77,9 @@ export async function createLocalDemo({port=Number(process.env.LOCAL_DEMO_PORT||
   }
   const objectDirectory=resolve(dataRoot,'artifacts'),objects=createPrivateObjectStore(objectDirectory);
   objects.head=async key=>{const path=resolve(objectDirectory,hash(String(key))+'.gz');if(!existsSync(path))return null;const stat=lstatSync(path);if(!stat.isFile()||stat.isSymbolicLink())throw Error('Private object must be a regular file');return {size:stat.size};};
-  const env={DB:connection.db,WATERFALL_CONFIG:raw?JSON.stringify(raw):undefined,WATERFALL_API_KEY:modelKey,OPENAI_MODEL:modelOverride,RESEARCH_BACKEND:backend,RESEARCH_BACKEND_URL:backendUrl,RESEARCH_BACKEND_TOKEN:backendToken,RESEARCH_ARCHIVE:objects,DATASET_ARCHIVE:objects,RESEARCH_STORAGE:'sqlite+files',BILIBILI_RELAY_TOKEN:process.env.BILIBILI_RELAY_TOKEN};
+  const discoveryPool=!sampleMode&&contentPoolPath?readResearchContentPool(contentPoolPath):null;
+  if(discoveryPool)info.discovery_pool=discoveryPool.lineage.cards_count;
+  const env={DB:connection.db,WATERFALL_CONFIG:raw?JSON.stringify(raw):undefined,WATERFALL_API_KEY:modelKey,OPENAI_MODEL:modelOverride,MODEL_CONFIG_FILE:sampleMode?undefined:configFile,RESEARCH_BACKEND:backend,RESEARCH_BACKEND_URL:backendUrl,RESEARCH_BACKEND_TOKEN:backendToken,RESEARCH_ARCHIVE:objects,DATASET_ARCHIVE:objects,RESEARCH_STORAGE:'sqlite+files',BILIBILI_RELAY_TOKEN:process.env.BILIBILI_RELAY_TOKEN,DISCOVERY_POOL:discoveryPool};
   const publicRoot=realpathSync(resolve(siteRoot,'public'));
   const send=(res,status,value,type='application/json; charset=utf-8')=>{res.writeHead(status,{'Content-Type':type,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':csp});res.end(value);};
   server=createServer(async(req,res)=>{
