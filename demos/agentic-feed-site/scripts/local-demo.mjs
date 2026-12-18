@@ -55,7 +55,7 @@ function database(path){
 function configuration(file,override,key){
  if(!file)return null;
  let raw;
- try{const path=resolve(file);if(!lstatSync(path).isFile()||lstatSync(path).isSymbolicLink())throw Error();raw=JSON.parse(readFileSync(path,'utf8'));if(!raw||typeof raw!=='object'||Array.isArray(raw)||!modelConfig({...raw,apiKey:key||raw.apiKey},undefined,override))throw Error();}
+ try{const path=resolve(file);if(!lstatSync(path).isFile()||lstatSync(path).isSymbolicLink())throw Error();raw=JSON.parse(readFileSync(path,'utf8'));const usableKey=key||raw?.apiKey||raw?.accounts?.find(account=>account?.apiKey)?.apiKey;if(!raw||typeof raw!=='object'||Array.isArray(raw)||(usableKey?!modelConfig({...raw,apiKey:usableKey},undefined,override):typeof raw.apiBase!=='string'||!raw.apiBase||!(override||raw.recommendationModelName||raw.modelName)))throw Error();}
  catch{throw Error('Local model/source configuration is unreadable or invalid');}
  return raw;
 }
@@ -79,7 +79,7 @@ export async function createLocalDemo({port=Number(process.env.LOCAL_DEMO_PORT||
   objects.head=async key=>{const path=resolve(objectDirectory,hash(String(key))+'.gz');if(!existsSync(path))return null;const stat=lstatSync(path);if(!stat.isFile()||stat.isSymbolicLink())throw Error('Private object must be a regular file');return {size:stat.size};};
   const discoveryPool=!sampleMode&&contentPoolPath?readResearchContentPool(contentPoolPath):null;
   if(discoveryPool)info.discovery_pool=discoveryPool.lineage.cards_count;
-  const env={DB:connection.db,WATERFALL_CONFIG:raw?JSON.stringify(raw):undefined,WATERFALL_API_KEY:modelKey,OPENAI_MODEL:modelOverride,RESEARCH_BACKEND:backend,RESEARCH_BACKEND_URL:backendUrl,RESEARCH_BACKEND_TOKEN:backendToken,RESEARCH_ARCHIVE:objects,DATASET_ARCHIVE:objects,RESEARCH_STORAGE:'sqlite+files',BILIBILI_RELAY_TOKEN:process.env.BILIBILI_RELAY_TOKEN,DISCOVERY_POOL:discoveryPool};
+  const env={DB:connection.db,WATERFALL_CONFIG:raw?JSON.stringify(raw):undefined,WATERFALL_API_KEY:modelKey,OPENAI_MODEL:modelOverride,MODEL_CONFIG_FILE:sampleMode?undefined:configFile,RESEARCH_BACKEND:backend,RESEARCH_BACKEND_URL:backendUrl,RESEARCH_BACKEND_TOKEN:backendToken,RESEARCH_ARCHIVE:objects,DATASET_ARCHIVE:objects,RESEARCH_STORAGE:'sqlite+files',BILIBILI_RELAY_TOKEN:process.env.BILIBILI_RELAY_TOKEN,DISCOVERY_POOL:discoveryPool};
   const publicRoot=realpathSync(resolve(siteRoot,'public'));
   const send=(res,status,value,type='application/json; charset=utf-8')=>{res.writeHead(status,{'Content-Type':type,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':csp});res.end(value);};
   server=createServer(async(req,res)=>{

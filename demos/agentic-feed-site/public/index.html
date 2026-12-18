@@ -26,7 +26,7 @@
       </form></main>
   </section>
   <div id="app" class="shell" hidden>
-    <aside class="sidebar"><div class="brand"><span class="brand-symbol">W</span><strong>Waterfall</strong></div><nav aria-label="主导航"><button class="nav-button active" data-view="feed"><span data-icon="feed"></span><span>发现</span></button><button class="nav-button" data-view="profile"><span data-icon="profile"></span><span>我的画像</span></button><button class="nav-button" data-view="rating"><span data-icon="like"></span><span>内容评分</span></button><button class="nav-button" data-view="blind"><span data-icon="blind"></span><span>盲选</span></button><button class="nav-button" data-view="data"><span data-icon="memory"></span><span>我的数据</span></button><button class="nav-button" data-view="trace"><span data-icon="trace"></span><span>浏览轨迹</span></button><button class="nav-button" data-view="sources"><span data-icon="sources"></span><span>内容来源</span></button></nav>
+    <aside class="sidebar"><div class="brand"><span class="brand-symbol">W</span><strong>Waterfall</strong></div><nav aria-label="主导航"><button class="nav-button active" data-view="feed"><span data-icon="feed"></span><span>发现</span></button><button class="nav-button" data-view="profile"><span data-icon="profile"></span><span>我的画像</span></button><button class="nav-button" data-view="rating"><span data-icon="like"></span><span>内容评分</span></button><button class="nav-button" data-view="blind"><span data-icon="blind"></span><span>盲选</span></button><button class="nav-button" data-view="data"><span data-icon="memory"></span><span>我的数据</span></button><button class="nav-button" data-view="trace"><span data-icon="trace"></span><span>浏览轨迹</span></button><button class="nav-button" data-view="sources"><span data-icon="sources"></span><span>内容来源</span></button><button class="nav-button" data-view="model"><span data-icon="tool"></span><span>模型配置</span></button></nav>
       <div class="sidebar-bottom"><a id="exportData" class="export-link" href="#">导出数据</a><button id="switchAccount" class="account"><span id="avatar" class="avatar"></span><span><strong id="accountName"></strong><small>切换账号</small></span><span class="account-arrow" data-icon="northeast"></span></button></div></aside>
     <main id="main" tabindex="-1">
       <div id="notice" class="notice" role="status" aria-live="polite" hidden><span id="noticeText"></span><button id="closeNotice" aria-label="关闭"><span data-icon="close"></span></button></div>
@@ -53,6 +53,17 @@
         <div class="trace-toolbar"><div><label for="traceSession">选择会话</label><select id="traceSession" aria-label="选择会话"></select></div><div class="trace-toolbar-right"><details class="trace-help"><summary>什么是“进入视野”？</summary><p>页面在前台且窗口有焦点时，卡片至少一半出现在信息流中并持续 1 秒，会记作进入视野；如果先点击，则立即记录。可见时长只表示卡片在信息流中显示的时间，不是外站的实际播放或阅读时长。</p></details><button id="traceLatest" type="button">回到最新 <span data-icon="down"></span></button></div></div><div class="trace-legend" aria-label="轨迹分类"><span class="user">用户操作</span><span class="agent">Agent 决策</span><span class="tool">来源工具</span><span class="exposure">浏览记录</span><span class="simulation">模拟用户</span><span class="state">画像与记忆</span><span class="system">信息流</span></div>
         <div class="trace-filters" role="group" aria-label="筛选轨迹"><button type="button" data-trace-filter="all" aria-pressed="true">全部</button><button type="button" data-trace-filter="actions" aria-pressed="false">用户操作</button><button type="button" data-trace-filter="viewing" aria-pressed="false">浏览与停留</button><button type="button" data-trace-filter="agent" aria-pressed="false">Agent 与工具</button></div>
         <div id="traceStatus" class="trace-status" role="status">正在读取轨迹…</div><div id="traceTimeline" class="trace-timeline" tabindex="0" aria-label="轨迹时间线"></div>
+      </section>
+      <section id="modelView" class="view narrow" hidden>
+        <header class="section-header"><h1>模型配置</h1><p>这里显示的就是当前正在使用的接口、模型和 API key。发现、匿名盲选和内容评分共用这一组。简单规则不调用模型。</p></header>
+        <form id="modelConfigForm">
+          <label for="modelApiBase">接口地址</label><input id="modelApiBase" required autocomplete="off" placeholder="https://example.com/v1">
+          <label for="modelNameInput">模型名称</label><input id="modelNameInput" required maxlength="200" autocomplete="off">
+          <label for="modelApiKey">API key</label><div class="secret-field"><input id="modelApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="不填则不调用模型"><button id="modelKeyToggle" class="secret-toggle" type="button" aria-label="显示 API key" aria-pressed="false" aria-controls="modelApiKey"><span data-icon="eye"></span></button></div>
+          <p id="modelKeyState" class="profile-help"></p>
+          <div class="form-actions"><button class="primary" type="submit">保存配置</button></div>
+          <p id="modelConfigError" class="form-error" hidden></p>
+        </form>
       </section>
       <section id="profileView" class="view narrow" hidden>
         <header class="section-header"><h1>我的画像</h1><p>写下你的背景和兴趣，帮助推荐更合适的内容。</p></header>

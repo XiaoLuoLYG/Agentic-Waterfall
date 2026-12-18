@@ -209,6 +209,7 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   exact(input,['sessionId','mode','preparationId']);check(typeof input.preparationId==='string','请先查看并确认本组共同输入',400);check(['rating','blind'].includes(input.mode),'评测类型无效');
   const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===input.preparationId&&row.session_id===session.session_id&&row.user_id===user.id&&row.mode===input.mode);check(prep,'共同输入准备记录不存在',404);
   const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing){send(200,{study:await visibleStudy(store,existing)});return true;}
+  check(config,'请先在模型配置里填写 API key',409);
   check(prep.backend_ready&&backend&&archive?.put,'参评系统计算后端或私有归档暂不可用',503);
   const already=store.rows.find(row=>row.kind==='research_job'&&row.preparation_id===prep.id);
   if(!already){const info=await capabilities();check(info,'参评系统计算后端暂不可用',503);const current=await context(info);check(current.fingerprint===prep.fingerprint,'共同输入已变化，请重新查看并确认',409);await store.recordOnce('research_job',session.session_id,`research-job:${prep.id}`,{track:'evaluation',mode:prep.mode,preparation_id:prep.id,status:'queued',context_hash:prep.context_hash});}

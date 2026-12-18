@@ -187,3 +187,19 @@ test('normal model acquisition uses configured model and the same durable datase
   const restored=await client(demo,a.cookie)('/api/export?sessionId='+a.sid+'&format=dataset');assert.equal(restored.status,200);assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(await restored.arrayBuffer()))).tables.contents,data.tables.contents);
  }finally{await demo?.close();rmSync(s.directory,{recursive:true,force:true});}
 });
+
+test('model settings page saves the shared endpoint without returning the key',async()=>{
+ const s=setup();let demo;
+ try{
+  demo=await createLocalDemo(s.options);const a=await account(demo,'model-owner','human');
+  const before=await (await a.api('/api/model-config')).json();
+  assert.equal(before.apiBase,'https://model.example/v1');assert.equal(before.keyConfigured,true);assert.equal(before.apiKey,'private-fixture-key');assert.equal(JSON.stringify(before).includes('private-source-key'),false);
+  const changed=await a.api('/api/model-config',{apiBase:'https://model.example/v1/',model:'saved-model',apiKey:''});
+  assert.equal(changed.status,200);const visible=await changed.json();assert.equal(visible.model,'saved-model');assert.equal(visible.keyConfigured,false);assert.equal(visible.apiKey,'');assert.equal(JSON.stringify(visible).includes('private'),false);
+  const stored=JSON.parse(readFileSync(s.configFile,'utf8'));assert.equal(stored.apiKey,undefined);assert.equal(stored.modelName,'saved-model');assert.equal(stored.providers.ZHIHU_API_KEY,'private-source-key');
+  assert.equal((await (await a.api('/api/config')).json()).model,null);
+  const replaced=await (await a.api('/api/model-config',{apiBase:'https://model.example/v1',model:'saved-model',apiKey:'replacement-key-1'})).json();
+  assert.equal(replaced.keyConfigured,true);assert.equal(JSON.parse(readFileSync(s.configFile,'utf8')).apiKey,'replacement-key-1');
+  assert.equal((await (await a.api('/api/config')).json()).model,'saved-model');
+ }finally{await demo?.close();rmSync(s.directory,{recursive:true,force:true});}
+});

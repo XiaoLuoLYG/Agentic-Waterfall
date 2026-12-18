@@ -1,6 +1,6 @@
 import {exportableAccountRows,mergeAccountDatasets} from './account-export.mjs';
 import { CloudAccounts, CloudStore } from './cloud-store.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {timingSafeEqual} from 'node:crypto';
@@ -15,6 +15,7 @@ import { DISCOVERY_MIN_SLATE, executeUnifiedPolicy, mixSourceRuns } from './unif
 import { lookupDemoHistory, demoInput } from './unified-input.mjs';
 import {handleResearch,assertResearchExportable,researchExportRows,researchStopped,researchReleaseRows,readResearchArtifact} from './research.mjs';
 import {researchPublicInput} from './research-input.mjs';
+import {applyModelFile, describeModelFile} from './model-settings.mjs';
 import {ONLINE_METHODS} from './research-methods.mjs';
 import {buildDataset} from './dataset-format.mjs';
 import datasetFormatPin from '../../.openai/dataset-format.json' with {type:'json'};
@@ -30,11 +31,11 @@ export function loadConfig(env = process.env) {
   try { file = JSON.parse(readFileSync(sourceConfigPath, 'utf8')); }
   catch (error) { check(error.code === 'ENOENT' && !env.XUANJI_CONFIG_FILE && !env.MODEL_CONFIG_FILE, '无法读取模型配置文件；不会静默降级', 500); }
   check(file && typeof file === 'object' && !Array.isArray(file), '模型配置文件格式无效', 500);
-  const key = env.OPENAI_API_KEY || file.apiKey;
+  const key = env.OPENAI_API_KEY || file.apiKey || file.accounts?.find(account => typeof account?.apiKey === 'string' && account.apiKey)?.apiKey;
   const base = env.OPENAI_BASE_URL || file.apiBase;
   const model = env.OPENAI_MODEL || file.recommendationModelName || file.modelName;
   if (!key && !base && !model && !env.XUANJI_CONFIG_FILE && !env.MODEL_CONFIG_FILE) return null;
-  check([key, base, model].every(value => typeof value === 'string' && value.trim()), '模型配置不完整：需 key、base URL 和 model；不会静默降级', 500);
+  check([base, model].every(value => typeof value === 'string' && value.trim()) && (typeof key !== 'string' || key.trim()), '模型配置不完整：需 base URL 和 model；不会静默降级', 500);
   let endpoint; try { endpoint = new URL(base); } catch { check(false, '模型 URL 格式无效', 500); }
   check(endpoint.protocol === 'https:' || (endpoint.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname)), '模型接口须使用 HTTPS 或本机 HTTP', 500);
   check(!endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash, '模型 URL 不应包含凭据、查询或片段', 500);
@@ -53,7 +54,7 @@ function publicBlind(row) {
 
 const DISCOVERY_SOURCE_NAMES = { applepodcasts:'Apple 播客', bilibili:'哔哩哔哩', cnnews:'中文资讯', datatourisme:'法国旅游', 'doaj-zh':'中文开放期刊', github:'GitHub', globalnews:'国际资讯', hackernews:'Hacker News', 'nasa-media':'NASA 影像', peertube:'PeerTube', plos:'PLOS 论文', reddit:'Reddit', stackexchange:'Stack Exchange', 'tainan-travel':'台南旅游', 'taiwan-events':'台湾活动', 'taoyuan-travel':'桃园旅游', tvmaze:'剧集资料', twitch:'Twitch', 'wikibooks-en':'英文维基教科书', wikipedia:'维基百科', 'wikipedia-zh':'中文维基', 'wikivoyage-zh':'中文维基导游', x:'X', youtube:'YouTube', zhihu:'知乎' };
 
-export function createCloudHandler({ db, config = null, sourceConfig = {}, sampleMode = false, relayToken = null, researchBackend = null, researchArchive = null, researchStorage = 'd1+r2', datasetArchive = null, datasetStorage = 'cloud-d1+r2', discoveryPool = null }) {
+export function createCloudHandler({ db, config = null, sourceConfig = {}, sampleMode = false, relayToken = null, researchBackend = null, researchArchive = null, researchStorage = 'd1+r2', datasetArchive = null, datasetStorage = 'cloud-d1+r2', discoveryPool = null, modelConfigFile = null, runtimeEnv = null }) {
   const store = new CloudStore(db); const accounts = new CloudAccounts(db); const busy = new Set(); const blindRunning = new Set(); const progress = new Map();
   const authRates = new Map(); const retrievalPages = new Map(); let activeHashes = 0;
   sourceConfig = config ? sourceConfig ?? loadSourceConfig(config.sourceConfigPath) : null;
@@ -191,6 +192,32 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
       }
       if (req.method === 'POST' && path === '/api/logout') { await accounts.logout(token); cookie(res, null); return send(res, 200, { user: null, sessionInfo: null }); }
       if (path.startsWith('/api/')) check(user, '请先登录', 401);
+      if (path === '/api/model-config') {
+        check(modelConfigFile && runtimeEnv, '这个部署不能在页面上改模型', 404);
+        const current = JSON.parse(runtimeEnv.WATERFALL_CONFIG || '{}');
+        if (req.method === 'GET') return send(res, 200, describeModelFile(current, runtimeEnv));
+        if (req.method !== 'POST') return send(res, 405, {error: '不支持的请求'});
+        const input = await body(req);
+        exact(input, ['apiBase', 'model', 'apiKey']);
+        let saved;
+        try { saved = applyModelFile(current, input); } catch (error) { return send(res, 400, {error: error.message}); }
+        if (researchBackend?.configureModel) {
+          try { await researchBackend.configureModel(saved.resolved); }
+          catch (error) { return send(res, error.status === 409 ? 409 : 503, {error: error.status === 409 ? '有评测正在进行，请等它结束后再保存' : '研究服务没有换上新模型'}); }
+        }
+        writeFileSync(modelConfigFile, JSON.stringify(saved.raw, null, 2) + '\n', {mode: 0o600});
+        runtimeEnv.WATERFALL_CONFIG = JSON.stringify(saved.raw);
+        runtimeEnv.OPENAI_MODEL = saved.raw.modelName;
+        if (typeof saved.raw.apiBase === 'string') runtimeEnv.OPENAI_BASE_URL = saved.raw.apiBase;
+        if (saved.resolved) {
+          runtimeEnv.WATERFALL_API_KEY = saved.resolved.key;
+          runtimeEnv.OPENAI_API_KEY = saved.resolved.key;
+        } else {
+          delete runtimeEnv.WATERFALL_API_KEY;
+          delete runtimeEnv.OPENAI_API_KEY;
+        }
+        return send(res, 200, describeModelFile(saved.raw, runtimeEnv));
+      }
       if(req.method==='GET'&&path==='/api/export'&&!url.searchParams.has('sessionId')&&!url.searchParams.has('format')){
         const {rows,unfinished}=exportableAccountRows(store),sessions=rows.filter(row=>row.kind==='session');
         const datasets=[];for(const session of sessions)datasets.push(await datasetFor(session.session_id,rows.filter(row=>row.session_id===session.session_id)));
@@ -509,6 +536,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
             const methodNames={waterfall:'Waterfall',clawrec:'ClawRec',i2agent:'i2Agent','generic-agent':'generic-agent',mars:'MARS',recagent:'RecAgent',tfidf:'TF-IDF'};
             let result;
             if(!sampleMode&&discoveryMethod!=='simple'){
+              check(config,'请先在模型配置里填写 API key',409);
               check(researchBackend,'这个方法需要研究计算服务',503);
               const info=await researchBackend.info();
               check(info?.ready&&Array.isArray(info.methods)&&info.methods.includes(discoveryMethod),'这个方法暂时不可用',503);

@@ -8,6 +8,7 @@ import {interleaveBySource} from '../../public/feed-layout.js';
 
 export function demoModelCall(config,signal,{thinkingMode}={}){
  return async request=>{
+  if(!config?.key)throw Error('还没有配置 API key');
   const attempt_id=randomUUID(),started_at=new Date().toISOString();
   const parameters={...config.requestParameters,...(thinkingMode==='enabled'&&config.requestParameters?.thinking?{enable_thinking:true,thinking:{type:'enabled'},extra_body:{...config.requestParameters.extra_body,thinking:{type:'enabled'}}}:{}),stream:true,stream_options:{include_usage:true}};
   const body={model:config.model,...parameters,...request};

@@ -123,7 +123,20 @@ export async function createResearchService({dataDir,token,runner,researchRoot,c
    try{
     const path=new URL(request.url).pathname;
     async function readJson(){let bytes=0;const chunks=[];const reader=request.body?.getReader();if(!reader)throw fail('request body required');try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>2097152)throw fail('research input too large',413);chunks.push(Buffer.from(value));}}finally{reader.releaseLock();}try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw fail('invalid JSON');}}
-    if(request.method==='GET'&&path==='/v1/info')return send(200,{...runner.info,ready:!closed&&!fatal,protocol:'awf-research-compute/1',methods:runner.info?.methods||methodIds,sources:runner.info?.sources||[],model:runner.info?.model||config.model||null,serial_execution:true,artifact_encoding:'gzip',...(fatal?{error:'research_storage_unavailable'}:{})});
+    if(request.method==='GET'&&path==='/v1/info')return send(200,{...runner.info,ready:!closed&&!fatal,protocol:'awf-research-compute/1',methods:runner.info?.methods||methodIds,sources:runner.info?.sources||[],model:config.key?(runner.info?.model||config.model||null):null,serial_execution:true,artifact_encoding:'gzip',...(fatal?{error:'research_storage_unavailable'}:{})});
+    if(request.method==='POST'&&path==='/v1/model'){
+     if(closed||fatal)throw fail('research service unavailable',503);
+     if(queue.length||scheduled)throw fail('research job in progress',409);
+     const input=await readJson();
+     if(input?.enabled===false){config.key='';return send(200,{model:null});}
+     if(!input||typeof input.key!=='string'||input.key.length<8||/[\r\n]/.test(input.key)||typeof input.model!=='string'||!input.model.trim()||input.model.length>200)throw fail('invalid model configuration',400);
+     let endpoint;try{endpoint=new URL(input.endpoint);}catch{throw fail('invalid model configuration',400);}
+     if(endpoint.protocol!=='https:'||!endpoint.pathname.endsWith('/chat/completions')||endpoint.username||endpoint.password||endpoint.search||endpoint.hash)throw fail('invalid model configuration',400);
+     const next={...config,key:input.key,endpoint:endpoint.href,model:input.model.trim(),timeoutMs:Number.isInteger(input.timeoutMs)?input.timeoutMs:config.timeoutMs,requestParameters:input.requestParameters&&typeof input.requestParameters==='object'?input.requestParameters:config.requestParameters};
+     const nextRunner=createResearchRunner({researchRoot,config:next,sourceConfig,candidatePool,archive,stateStore,methodIds:ONLINE_METHODS});
+     config=next;runner=nextRunner;
+     return send(200,{model:config.model});
+    }
     if(request.method==='POST'&&path==='/v1/candidates/preview'){
      if(closed||fatal)throw fail('research service unavailable',503);if(!candidatePool)throw fail('candidate pool unavailable',409);
      const input=validatePreview(await readJson()),selection=selectResearchCandidates(candidatePool,{user_id:input.user_id,context_hash:input.context_hash,public_input:input.public_input}),basis=publicCandidateBasis(selection);
