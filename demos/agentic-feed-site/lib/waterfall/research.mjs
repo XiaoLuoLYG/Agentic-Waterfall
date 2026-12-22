@@ -212,7 +212,26 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   check(config,'请先在模型配置里填写 API key',409);
   check(prep.backend_ready&&backend&&archive?.put,'参评系统计算后端或私有归档暂不可用',503);
   const already=store.rows.find(row=>row.kind==='research_job'&&row.preparation_id===prep.id);
-  if(!already){const info=await capabilities();check(info,'参评系统计算后端暂不可用',503);const current=await context(info);check(current.fingerprint===prep.fingerprint,'共同输入已变化，请重新查看并确认',409);await store.recordOnce('research_job',session.session_id,`research-job:${prep.id}`,{track:'evaluation',mode:prep.mode,preparation_id:prep.id,status:'queued',context_hash:prep.context_hash});}
+  if(!already){
+   const info=await capabilities();check(info,'参评系统计算后端暂不可用',503);const current=await context(info);check(current.fingerprint===prep.fingerprint,'共同输入已变化，请重新查看并确认',409);
+   // Reuse a frozen companion-mode study (rating <-> blind) from the exact same checkpoint & candidate set
+   // so both question formats evaluate the identical frozen slates without state or retrieval drift.
+   const companion=store.rows.findLast(row=>{
+    if(row.kind!=='research_study'||row.session_id!==session.session_id||row.mode===prep.mode||!row.summary||!row.artifact_ref)return false;
+    const otherPrep=store.rows.find(p=>p.kind==='research_preparation'&&p.id===row.preparation_id);
+    if(!otherPrep||otherPrep.fingerprint!==prep.fingerprint)return false;
+    if((prep.candidate_set_sha256||null)!==(otherPrep.candidate_set_sha256||null))return false;
+    return sameResearchMethods(row.method_ids||[],prep.methods||METHODS);
+   });
+   if(companion){
+    const cleanSummary=structuredClone(companion.summary);
+    const record={track:'evaluation',mode:prep.mode,preparation_id:prep.id,reused_from_study_id:companion.id,reused_run_id:cleanSummary.run_id||null,collection_profile_id:prep.collection_profile_id||null,collection_subset:prep.collection_subset||'general',protocol:'awf-evaluation/4.0',method_ids:[...prep.methods],annotation_policy:'evaluation_only',context_hash:prep.context_hash,public_input:prep.public_input,summary:cleanSummary,artifact_ref:structuredClone(companion.artifact_ref),...questions(cleanSummary,prep.mode)};
+    check(Buffer.byteLength(JSON.stringify(record))<900000,'评测摘要过大',502);
+    const study=await store.recordOnce('research_study',session.session_id,`research-study:${prep.id}`,record);
+    send(201,{study:await visibleStudy(store,study)});return true;
+   }
+   await store.recordOnce('research_job',session.session_id,`research-job:${prep.id}`,{track:'evaluation',mode:prep.mode,preparation_id:prep.id,status:'queued',context_hash:prep.context_hash});
+  }
   let job;try{job=await backend.start(payload(prep));}catch{check(false,'参评系统任务连接失败，可重新连接同一任务',503);}const response=await finish(prep,job);send(response.study?201:202,response);return true;
  }
  check(req.method==='POST'&&['/api/research/present','/api/research/answer','/api/research/interaction','/api/research/simulate'].includes(path),'地址不存在',404);
