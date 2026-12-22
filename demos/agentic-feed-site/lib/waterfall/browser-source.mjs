@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {check} from './core.mjs';
+import {sourceTags} from './sources.mjs';
 
 const delay=(ms,signal)=>new Promise((resolve,reject)=>{
   if(signal?.aborted)return reject(new Error('来源请求已取消'));
@@ -42,7 +43,8 @@ export async function completeRelaySource(db,id,rows,failed=false){
   const results=rows.map(row=>{
     check(row && typeof row.id==='string' && /^BV[A-Za-z0-9]{10}$/.test(row.id) && typeof row.title==='string' && row.title.length>0 && row.title.length<=300,'来源内容格式无效');
     let image='';try{const u=new URL(row.image);if(u.protocol==='https:' && (u.hostname.endsWith('.hdslb.com')||u.hostname.endsWith('.bilibili.com')) && !u.username && !u.password && !u.port)image=u.href}catch{}
-    return {id:row.id,title:row.title,summary:String(row.summary||'').slice(0,1600),author:String(row.author||'').slice(0,160),published:String(row.published||'').slice(0,80),duration:String(row.duration||'').slice(0,40),image};
+    const tags=sourceTags(row.tags);
+    return {id:row.id,title:row.title,summary:String(row.summary||'').slice(0,1600),author:String(row.author||'').slice(0,160),published:String(row.published||'').slice(0,80),duration:String(row.duration||'').slice(0,40),image,...(tags.length?{tags}:{})};
   });
   await db.prepare("UPDATE source_jobs SET result=? WHERE id=? AND source='bilibili' AND result IS NULL").bind(JSON.stringify(failed?{error:true}:{results}),id).run();
 }

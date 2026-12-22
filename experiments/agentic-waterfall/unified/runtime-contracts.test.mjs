@@ -108,6 +108,30 @@ test('metadata lookup request limit is separate from the unique candidate budget
  assert.equal(rejected.execution_results[0].error,'unique_acquisition_budget_exhausted');
 });
 
+test('an open feed treats a partial request as an addition to retained interests',async()=>{
+ const seen=[];
+ const fixture=input();
+ fixture.protocol={mode:'acquire',max_model_calls:1};
+ await runEpisode(fixture,{modelCall:async request=>{
+  seen.push(request.messages[0].content);
+  const {observation:o}=JSON.parse(request.messages[1].content);
+  return {content:JSON.stringify({decision_id:o.decision_id,actions:[action('rank','recommend',{ordered_item_ids:['A'],delivery:'replace_pending'})]})};
+ }});
+ assert.match(seen[0],/relative adjustment/);
+ assert.match(seen[0],/part of the acquisition budget/);
+ assert.match(seen[0],/mark that task completed before searching/);
+ assert.doesNotMatch(seen[0],/use the strongest supported current task/);
+ const fixed=input();
+ fixed.protocol={mode:'fixed_candidates',max_model_calls:1,top_k:1};
+ const fixedSeen=[];
+ await runEpisode(fixed,{modelCall:async request=>{
+  fixedSeen.push(request.messages[0].content);
+  const {observation:o}=JSON.parse(request.messages[1].content);
+  return {content:JSON.stringify({decision_id:o.decision_id,actions:[action('rank','recommend',{ordered_item_ids:['A'],delivery:'replace_pending'})]})};
+ }});
+ assert.doesNotMatch(fixedSeen[0],/relative adjustment/);
+});
+
 test('production prompt and generated instructions use English',async()=>{
  assert.match(SYSTEM_PROMPT,/dialogue/);assert.match(SYSTEM_PROMPT,/behavior_events/);assert.match(SYSTEM_PROMPT,/user_state/);assert.match(SYSTEM_PROMPT,/environment/);
  assert.doesNotMatch(SYSTEM_PROMPT,/[\u3400-\u9fff]/);assert.match(SYSTEM_PROMPT,/retrieval scores/i);

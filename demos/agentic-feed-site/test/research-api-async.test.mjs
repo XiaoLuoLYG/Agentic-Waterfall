@@ -10,6 +10,19 @@ test('confirmed input retains a real command once under its original event ident
  const p=(await a.api('/api/research/prepare',{sessionId:a.sid,mode:'rating'})).body.preparation,events=p.public_input.evidence.filter(row=>row.type==='command');
  assert.equal(events.length,1);assert.equal(events[0].id,command.id);assert.equal(events[0].event_time,command.event_time);assert.equal(events[0].available_at,command.available_at);
 });
+test('refreshed copies of one command stay one dialogue line under the original event',async()=>{
+ const f=fixture(),a=await account(f.env,'copied-command'),store=new CloudStore(f.env.DB);await store.load(a.user);
+ const text='可以给我推送一些权志龙有关的内容吗';
+ const command=await store.record('command',a.sid,{track:'feed',text});
+ const linked=inputSnapshot(store,a.sid,text);linked.command_event_id=command.id;await store.record('input',a.sid,{track:'feed',input_snapshot:linked});
+ for(const id of ['prefetch-copy-1','prefetch-copy-2']){const copy=inputSnapshot(store,a.sid,text);copy.id=id;delete copy.command_event_id;await store.record('input',a.sid,{track:'feed',input_snapshot:copy});}
+ const again=await store.record('command',a.sid,{track:'feed',text});
+ const second=inputSnapshot(store,a.sid,text);second.command_event_id=again.id;await store.record('input',a.sid,{track:'feed',input_snapshot:second});
+ const next=inputSnapshot(store,a.sid,text);
+ assert.deepEqual(next.recent_commands.map(row=>row.id),[command.id,again.id]);
+ assert.equal(next.recent_commands[0].available_at,command.available_at);
+ assert.equal(next.recent_commands[1].available_at,again.available_at);
+});
 test('rating and blind answers loaded before sealing cannot commit after identity disclosure',{timeout:3000},async()=>{
  for(const mode of ['rating','blind']){
   const f=fixture(),a=await account(f.env,'seal-race-'+mode),p=(await a.api('/api/research/prepare',{sessionId:a.sid,mode})).body.preparation;
@@ -29,6 +42,7 @@ test('five-system jobs require owned current preparation and reuse the immutable
  const f=fixture(),a=await account(f.env,'owned-input'),b=await account(f.env,'other-input');
  assert.equal((await a.api('/api/research/start',{sessionId:a.sid,mode:'rating'})).status,400);assert.equal(f.starts,0);
  const prepared=await a.api('/api/research/prepare',{sessionId:a.sid,mode:'rating'});assert.equal(prepared.status,201,JSON.stringify(prepared.body));const p=prepared.body.preparation;assert.equal(p.methods.length,5);assert.equal(p.backend_ready,true);assert.equal(p.public_input.provided_profile.profile,'明确提供的摄影画像');
+ assert.equal(p.agent_histories.waterfall.profile.provided_profile.profile,'明确提供的摄影画像');assert.equal(p.agent_histories['fixed-retrieval'].profile.receives_behavior_history,false);assert.equal(p.agent_histories.mars,undefined);
  assert.equal((await b.api('/api/research/start',{sessionId:b.sid,mode:'rating',preparationId:p.id})).status,404);
  await a.api('/api/settings',{settings:{interests:['新兴趣']}});assert.equal((await a.api('/api/research/start',{sessionId:a.sid,mode:'rating',preparationId:p.id})).status,409);assert.equal(f.starts,0);
  const next=(await a.api('/api/research/prepare',{sessionId:a.sid,mode:'rating'})).body.preparation,input={sessionId:a.sid,mode:'rating',preparationId:next.id};assert.equal((await a.api('/api/research/start',input)).status,202);assert.equal((await a.api('/api/research/start',input)).status,202);assert.equal(f.starts,1);
@@ -132,4 +146,16 @@ test('sealed details JSON sidecar retains the actual score, 24 unknown answers a
  const record=downloaded.details.record;assert.ok(record.version);assert.equal(record.study_id,study.id);assert.equal(record.session_id,a.sid);assert.equal(record.mode,'rating');assert.equal(record.legacy,false);assert.equal(record.data_origin,'human');assert.equal(record.history_cutoff.captured_at,preparation.captured_at);assert.equal(record.input.captured_at,preparation.captured_at);assert.equal(record.total,25);assert.equal(record.completed,1);assert.equal(record.unknown,24);assert.equal(record.stopped,true);assert.equal(record.questions.length,25);assert.equal(record.mappings.length,25);assert.equal(record.answers.length,1);assert.equal(record.answers[0].rating_value,3);assert.equal(record.stops.length,1);assert.ok(record.artifact_ref.sha256);assert.equal(record.artifact_url,downloaded.details.artifact_url);
  const store=new CloudStore(f.env.DB);await store.load(a.user);assert.deepEqual(record.answers[0],store.rows.find(row=>row.kind==='evaluation'&&row.study_id===study.id));assert.deepEqual(record.stops[0],store.rows.find(row=>row.kind==='research_stop'&&row.study_id===study.id));
  assert.equal((await b.raw(`/api/research/details?sessionId=${b.sid}&studyId=${encodeURIComponent(study.id)}&download=1`)).status,404);
+});
+
+test('prepare previews the shared candidate basis and start reuses that exact set',async()=>{
+ const f=fixture(),a=await account(f.env,'candidate-basis');
+ const ids=Array.from({length:20},(_,index)=>`content:${index}`),hash='ab'.repeat(32);
+ const basis={positives:[{title:'已点开的相机',action:'open',event_time:'2026-03-01T00:00:00Z',match:'content_hash',tags:['camera'],keywords:[],recalls:[{kind:'tag',key:'camera',count:10}]}],tag_recall_total:10,title_recall_total:0,random_fill_count:190,candidate_set_sha256:hash,sampler_version:'positive-tags-10-title-10-v1'};
+ let previews=0;f.env.RESEARCH_BACKEND.previewCandidates=async input=>{previews++;assert.equal(input.user_id,a.user);assert.equal(input.public_input.provided_profile.profile,'明确提供的摄影画像');return {candidate_ids:ids,candidate_set_sha256:hash,basis};};
+ const prepared=await a.api('/api/research/prepare',{sessionId:a.sid,mode:'blind'});assert.equal(prepared.status,201);assert.equal(f.starts,0);assert.equal(previews,1);
+ assert.deepEqual(prepared.body.preparation.candidate_basis,basis);assert.equal(prepared.body.preparation.candidate_ids,undefined);assert.equal(JSON.stringify(prepared.body).includes('content:0'),false);
+ assert.equal((await a.api('/api/research/prepare',{sessionId:a.sid,mode:'blind'})).status,200);assert.equal(previews,2);
+ const started=await a.api('/api/research/start',{sessionId:a.sid,mode:'blind',preparationId:prepared.body.preparation.id});assert.equal(started.status,202);assert.equal(f.starts,1);
+ assert.deepEqual(f.jobs.get(prepared.body.preparation.id).frozen_candidates,{candidate_ids:ids,candidate_set_sha256:hash});
 });

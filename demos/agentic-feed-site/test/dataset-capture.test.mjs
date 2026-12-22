@@ -89,18 +89,18 @@ async function account(env,username){
 test('cloud dataset keeps unshown content private, preserves seals and old exports',async t=>{
  const r2=bucket(),env={DB:database(),DATASET_ARCHIVE:r2,WATERFALL_CONFIG:JSON.stringify({apiKey:'private-fixture-key',apiBase:'https://model.example',modelName:'fixture'})};
  t.mock.method(globalThis,'fetch',async(address,options)=>{
-  if(!String(address).startsWith('https://model.example'))return Response.json({hits:[1,2,3].map(n=>({objectID:String(n),title:'Public '+n,story_text:'Summary '+n+'x'.repeat(2000),author:'Public author'}))});
+  if(!String(address).startsWith('https://model.example'))return Response.json({hits:Array.from({length:15},(_,n)=>({objectID:String(n+1),title:'Public '+(n+1),story_text:'Summary '+(n+1)+'x'.repeat(2000),author:'Public author'}))});
   const observation=JSON.parse(JSON.parse(options.body).messages[1].content).observation,items=observation.environment.candidate_pool;
-  const action=items.length?{action_id:'recommend',kind:'recommend',arguments:{ordered_item_ids:[items[0].id],delivery:'replace_pending'}}:{action_id:'acquire',kind:'acquire',arguments:{source_ids:['hackernews'],query:'public',mode:'search',content_types:['text'],limit:1}};
+  const action=items.length>=15?{action_id:'recommend',kind:'recommend',arguments:{ordered_item_ids:items.slice(0,15).map(item=>item.id),delivery:'replace_pending'}}:{action_id:'acquire',kind:'acquire',arguments:{source_ids:['hackernews'],query:'public',mode:'search',content_types:['text'],limit:15}};
   return Response.json({choices:[{message:{content:JSON.stringify({decision_id:observation.decision_id,actions:[{...action,evidence_refs:[],depends_on:[]}]})}}]});
  });
  const a=await account(env,'dataset-a'),b=await account(env,'dataset-b'),sid=a.session.session_id;
- const response=await a.request('/api/run',{sessionId:sid,command:'public'});assert.equal(response.status,200,await response.clone().text());const run=(await response.json()).run;assert.equal(run.slate.length,1);
- const status=await (await a.request(`/api/dataset/status?sessionId=${sid}`)).json();assert.equal(status.returned_items,3);assert.equal(status.contents,3);assert.equal(status.archive_ready,true);assert(!JSON.stringify(status).includes('joint-v1'));assert(!JSON.stringify(status).includes('mapping'));
+ const response=await a.request('/api/run',{sessionId:sid,discoveryMethod:'waterfall',command:'public'});assert.equal(response.status,200,await response.clone().text());const run=(await response.json()).run;assert.equal(run.slate.length,15);
+ const status=await (await a.request(`/api/dataset/status?sessionId=${sid}`)).json();assert.equal(status.returned_items,15);assert.equal(status.contents,15);assert.equal(status.archive_ready,true);assert(!JSON.stringify(status).includes('joint-v1'));assert(!JSON.stringify(status).includes('mapping'));
  for(const path of [`/api/dataset/status?sessionId=${sid}`,`/api/export?sessionId=${sid}&format=dataset`])assert.equal((await b.request(path)).status,404);
  assert.equal((await b.request(`/api/dataset/retry?sessionId=${sid}`,{})).status,404);
  const download=await a.request(`/api/export?sessionId=${sid}&format=dataset`);assert.equal(download.status,200);assert.equal(download.headers.get('content-type'),'application/gzip');
- const transport=JSON.parse(gunzipSync(Buffer.from(await download.arrayBuffer())));assert.equal(transport.schema_version,'awf-dataset/1.0');assert.equal(transport.tables.ratings.length,0);assert.equal(transport.tables.slates[0].items.length,1);assert.equal(transport.tables.tool_calls.find(row=>row.results?.length===3).results.length,3);assert(transport.tables.contents.some(row=>row.summary.length>1600));assert(!JSON.stringify(transport).includes('private-fixture-key'));
+ const transport=JSON.parse(gunzipSync(Buffer.from(await download.arrayBuffer())));assert.equal(transport.schema_version,'awf-dataset/1.0');assert.equal(transport.tables.ratings.length,0);assert.equal(transport.tables.slates[0].items.length,15);assert.equal(transport.tables.tool_calls.find(row=>row.results?.length===15).results.length,15);assert(transport.tables.contents.some(row=>row.summary.length>1600));assert(!JSON.stringify(transport).includes('private-fixture-key'));
  assert.equal((await a.request(`/api/export?sessionId=${sid}&format=json`)).status,200);const jsonl=await a.request(`/api/export?sessionId=${sid}&format=jsonl`);assert.equal(jsonl.status,200);assert((await jsonl.text()).includes('"kind":"run"'));
  const store=new CloudStore(env.DB);await store.load(a.session.user_id);
  const study=await store.record('research_study',sid,{mode:'rating',items:[{id:'q',item:item(1)}],pairs:[],result:{methods:[]},mappings:[{method_id:'private-method'}]});
@@ -118,7 +118,7 @@ test('failed model round still archives its successful acquisition and recovers 
   return Response.json({choices:[{message:{content:JSON.stringify({decision_id:observation.decision_id,actions:[{action_id:'get',kind:'acquire',arguments:{source_ids:['hackernews'],mode:'search',query:'public',content_types:['text'],limit:1},evidence_refs:[],depends_on:[]}]})}}]});
  });
  const a=await account(env,'failed-capture'),sid=a.session.session_id;
- assert.equal((await a.request('/api/run',{sessionId:sid,command:'public'})).status,502);
+ assert.equal((await a.request('/api/run',{sessionId:sid,discoveryMethod:'waterfall',command:'public'})).status,502);
  const status=await (await a.request(`/api/dataset/status?sessionId=${sid}`)).json();assert.equal(status.captures.pending,1);assert.equal(status.returned_items,3);assert.equal(status.contents,3);
  const pending=await a.request(`/api/export?sessionId=${sid}&format=dataset`);assert.equal(pending.status,200);const data=JSON.parse(gunzipSync(Buffer.from(await pending.arrayBuffer())));assert.equal(data.artifact_refs[0].availability,'pending_retry');assert(data.tables.contents.length>=3);assert(data.tables.runs.some(run=>run.status==='failed'));
  r2.fail=false;const retried=await a.request(`/api/dataset/retry?sessionId=${sid}`,{});assert.equal(retried.status,200);assert.equal((await retried.json()).archive_ready,true);
