@@ -123,3 +123,44 @@ test('fixed_candidates short-history large pool uses bounded batches with index 
   assert.equal(res.ordered_item_ids.length, 40);
   assert.equal(new Set(res.ordered_item_ids).size, 40);
 });
+
+test('top-20 verification rejects missing or out-of-shortlist indices and preserves tail ranks 21..N', async () => {
+  const make26 = () => ({
+    observation: {
+      schema_version: 'agentic-waterfall-v1', decision_id: 'v26', user_id: 'u4', session_id: 's4',
+      observed_at: null, trigger: 'bench', dialogue: [],
+      behavior_events: [{id: 'ev0', type: 'click', payload: {title: 'Science'}}],
+      user_state: {version: 0, records: []},
+      environment: {candidate_pool: Array.from({length: 26}, (_, i) => ({id: `n${i + 1}`, title: `News ${i + 1}`})), pending_queue: [], visible_item_ids: [], sources: []},
+    },
+    protocol: {mode: 'fixed_candidates', top_k: 26, require_full_ranking: true, max_model_calls: 20, max_tool_calls: 0, max_acquired_items: 0, max_output_tokens: 4096},
+  });
+  for (const mode of ['valid', 'missing_one', 'full_reverse_26']) {
+    let n = 0, initTop20 = null, initTail = null;
+    const res = await runEpisode(make26(), {
+      experiment: 'mind',
+      modelCall: async req => {
+        n++;
+        const body = JSON.parse(req.messages.at(-1).content);
+        const idxs = body.observation.environment.candidate_pool.map(x => x.candidate_index);
+        if (n === 1) return ok({decision_id: 'v26', actions: [{action_id: 's1', kind: 'update_state', arguments: {base_version: 0, edits: [{op: 'upsert', record: {id: 'r1', kind: 'preference', key: 'k', value: 'science', scope: 'user', scope_id: 'u4', status: 'active', basis: 'observed', evidence_refs: ['ev0']}}]}, evidence_refs: ['ev0'], depends_on: []}]});
+        if (n === 2 || n === 3) return ok({decision_id: 'v26', actions: [{action_id: `b${n}`, kind: 'recommend', arguments: {candidate_scores: idxs.map(idx => [idx, 100 - idx]), delivery: 'replace_pending'}, evidence_refs: [], depends_on: []}]});
+        assert.equal(body.context.verification_step, true);
+        initTop20 = body.observation.environment.candidate_pool.map(x => x.id);
+        initTail = Array.from({length: 26}, (_, i) => `n${i + 1}`).filter(id => !initTop20.includes(id));
+        const badOrGood = mode === 'valid' ? [...idxs].reverse() : mode === 'missing_one' ? idxs.slice(0, 19) : Array.from({length: 26}, (_, i) => 26 - i);
+        return ok({decision_id: 'v26', actions: [{action_id: `v${n}`, kind: 'recommend', arguments: {ordered_candidate_indices: badOrGood, delivery: 'replace_pending'}, evidence_refs: [], depends_on: []}]});
+      },
+    });
+    assert.equal(res.status, 'submitted');
+    assert.equal(n, 4);
+    assert.equal(res.ordered_item_ids.length, 26);
+    assert.deepEqual(res.ordered_item_ids.slice(20), res.initial_ordered_item_ids.slice(20));
+    if (mode === 'valid') {
+      assert.deepEqual(res.ordered_item_ids.slice(0, 20), [...initTop20].reverse());
+    } else {
+      assert.deepEqual(res.ordered_item_ids, res.initial_ordered_item_ids);
+      for (const tailId of initTail) assert.ok(!res.ordered_item_ids.slice(0, 20).includes(tailId));
+    }
+  }
+});

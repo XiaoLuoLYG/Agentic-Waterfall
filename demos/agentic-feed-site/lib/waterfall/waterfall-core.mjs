@@ -572,7 +572,11 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
         const availableCount=observation.environment.candidate_pool.length,toolsLeft=observation.environment.budget?.remaining_tool_calls??0;
         const floor=!phase&&constraints.min_slate?(availableCount<constraints.min_slate&&toolsLeft===0?` Only ${availableCount} candidates are available and no tool calls remain. Recommend every available candidate.`:` Deliver at least ${constraints.min_slate} items and no more than top_k. A shorter recommend is not accepted. Ending the task before that ranking is not accepted; choose the closest candidates already in the pool.`):'';
         ({decision,shortlistMeta}=await requestDecision(observation,context,extra+guidance+floor,verifyMode,batchSlice));
-      }catch(e){if(!e.recoverableModelFormat||phase)throw e;return {model_format_error:e.message,new_actions:0,execution_results:[]};}
+      }catch(e){
+        if(!e.recoverableModelFormat||phase)throw e;
+        if(verifyMode){shortlistVerified=true;formatFeedback=null;return {call_index:executionIndex,new_actions:0,execution_results:[]};}
+        return {model_format_error:e.message,new_actions:0,execution_results:[]};
+      }
     }
     if(batchSlice){
       const actions=Array.isArray(decision?.actions)?decision.actions:[];
@@ -619,6 +623,15 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
       }
       return {call_index:executionIndex,new_actions:1,execution_results:[{kind:'batch_score',status:'success',batch:batchCursor}]};
     }
+    if(verifyMode&&shortlistMeta){
+      const reqSet=new Set(shortlistMeta.shortlistIndices);
+      const rec=(Array.isArray(decision?.actions)?decision.actions:[]).find(a=>a?.kind==='recommend'&&Array.isArray(a?.arguments?.ordered_candidate_indices));
+      const idx=rec?.arguments?.ordered_candidate_indices;
+      if(!Array.isArray(idx)||idx.length!==reqSet.size||new Set(idx).size!==reqSet.size||!idx.every(v=>Number.isInteger(v)&&reqSet.has(v))){
+        shortlistVerified=true;
+        return {call_index:executionIndex,new_actions:0,execution_results:[]};
+      }
+    }
     const normalized=normalizeDecision(decision,observation.environment.candidate_pool,shortlistMeta||{});normalizations.push(...normalized.repairs.map(r=>({...r,call_index:executionIndex})));
     const registered=[],review={requirements:currentRequirements(observation),evidence:new Set(acquiredEvidence(observation))};
     for(const action of Array.isArray(normalized.decision?.actions)?normalized.decision.actions:[])if(['recommend','idle'].includes(action?.kind)&&!actionInputs.has(action.action_id)){
@@ -629,6 +642,7 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
       if(!['action_id_reuse_with_different_payload','action_id_already_in_progress','unsupported_content_types','unsupported_source_or_mode','source_ids_required','invalid_acquire_limit','tool_budget_exhausted','state_evidence_missing','invalid_decision','invalid_actions','invalid_dependency','dependency_cycle','invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_few_recommendations','too_many_recommendations','invalid_delivery','slate_required'].includes(e.message))throw e;
       for(const id of registered)actionInputs.delete(id);
       const call=modelCalls.findLast(x=>x.context?.call_index===executionIndex);if(call){call.error=e.message;call.error_details=e.details;}
+      if(verifyMode){shortlistVerified=true;formatFeedback=null;return {call_index:executionIndex,new_actions:0,execution_results:[]};}
       formatFeedback={error:e.message,call_index:executionIndex,...(e.details?{error_details:e.details}:{}),message:'No actions from this response were executed. Correct the reported issue and regenerate the decision with new action IDs.'};
       return {model_format_error:e.message,new_actions:0,execution_results:[]};
     }
