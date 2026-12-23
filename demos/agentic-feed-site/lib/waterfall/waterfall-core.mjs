@@ -625,8 +625,9 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
     }
     if(verifyMode&&shortlistMeta){
       const reqSet=new Set(shortlistMeta.shortlistIndices);
-      const rec=(Array.isArray(decision?.actions)?decision.actions:[]).find(a=>a?.kind==='recommend'&&Array.isArray(a?.arguments?.ordered_candidate_indices));
-      const idx=rec?.arguments?.ordered_candidate_indices;
+      const recs=(Array.isArray(decision?.actions)?decision.actions:[]).filter(a=>a?.kind==='recommend');
+      const args=recs.length===1?recs[0].arguments:null;
+      const idx=args?.ordered_item_ids==null?args?.ordered_candidate_indices:null;
       if(!Array.isArray(idx)||idx.length!==reqSet.size||new Set(idx).size!==reqSet.size||!idx.every(v=>Number.isInteger(v)&&reqSet.has(v))){
         shortlistVerified=true;
         return {call_index:executionIndex,new_actions:0,execution_results:[]};

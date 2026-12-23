@@ -135,7 +135,7 @@ test('top-20 verification rejects missing or out-of-shortlist indices and preser
     },
     protocol: {mode: 'fixed_candidates', top_k: 26, require_full_ranking: true, max_model_calls: 20, max_tool_calls: 0, max_acquired_items: 0, max_output_tokens: 4096},
   });
-  for (const mode of ['valid', 'missing_one', 'full_reverse_26']) {
+  for (const mode of ['valid', 'missing_one', 'full_reverse_26', 'extra_recommend', 'conflicting_ids']) {
     let n = 0, initTop20 = null, initTail = null;
     const res = await runEpisode(make26(), {
       experiment: 'mind',
@@ -148,8 +148,13 @@ test('top-20 verification rejects missing or out-of-shortlist indices and preser
         assert.equal(body.context.verification_step, true);
         initTop20 = body.observation.environment.candidate_pool.map(x => x.id);
         initTail = Array.from({length: 26}, (_, i) => `n${i + 1}`).filter(id => !initTop20.includes(id));
-        const badOrGood = mode === 'valid' ? [...idxs].reverse() : mode === 'missing_one' ? idxs.slice(0, 19) : Array.from({length: 26}, (_, i) => 26 - i);
-        return ok({decision_id: 'v26', actions: [{action_id: `v${n}`, kind: 'recommend', arguments: {ordered_candidate_indices: badOrGood, delivery: 'replace_pending'}, evidence_refs: [], depends_on: []}]});
+        const fullReverse = Array.from({length: 26}, (_, i) => 26 - i);
+        const order = mode === 'missing_one' ? idxs.slice(0, 19) : mode === 'full_reverse_26' ? fullReverse : [...idxs].reverse();
+        const rec = {action_id: 'verify', kind: 'recommend', arguments: {ordered_candidate_indices: order, delivery: 'replace_pending'}, evidence_refs: [], depends_on: []};
+        if (mode === 'conflicting_ids') rec.arguments.ordered_item_ids = [...body.observation.environment.pending_queue].reverse();
+        const actions = [rec];
+        if (mode === 'extra_recommend') actions.push({...rec, action_id: 'second', arguments: {...rec.arguments, ordered_candidate_indices: fullReverse}, depends_on: ['verify']});
+        return ok({decision_id: 'v26', actions});
       },
     });
     assert.equal(res.status, 'submitted');
