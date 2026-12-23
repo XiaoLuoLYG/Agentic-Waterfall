@@ -42,6 +42,13 @@ const RETRY_DELAY_MS = 5 * 60 * 1000;
 const retryableFailure = error => error?.retryable === true || /^(?:source_timeout|source_network_error|source_body_error|empty_response|(?:provider_)?http_(?:408|425|429|5\d\d))$/.test(error?.sourceCode || '');
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const text = value => String(value ?? '').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '').replace(/<[^>]*>/g, ' ').replace(/&(?:amp|lt|gt|quot|apos|#39|nbsp);/g, x => ({ '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'", '&#39;': "'", '&nbsp;': ' ' })[x]).replace(/&#(x[0-9a-f]+|\d+);/gi, (_, n) => { const v = n[0].toLowerCase() === 'x' ? parseInt(n.slice(1), 16) : Number(n); return v > 0 && v <= 0x10ffff ? String.fromCodePoint(v) : ''; }).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+export function sourceTags(value){
+ const parts=[];
+ const visit=entry=>{if(Array.isArray(entry)){for(const item of entry)visit(item);return;}if(entry&&typeof entry==='object'){visit(entry.webTitle||entry.name||entry.tag_name||entry.tag||entry.value||'');return;}for(const part of String(entry??'').split(/[,，、]/))parts.push(part);};
+ visit(value);const seen=new Set(),tags=[];
+ for(const part of parts){const tag=text(part).slice(0,40);if(!tag||/^https?:\/\//i.test(tag)||tag.length<2&&!/\p{Script=Han}/u.test(tag))continue;const key=tag.normalize('NFKC').toLowerCase();if(seen.has(key))continue;seen.add(key);tags.push(tag);if(tags.length>=12)break;}
+ return tags;
+}
 
 function publicUrl(value) {
   try {
@@ -110,8 +117,9 @@ function item(source, query, raw) {
   if (raw.author) body.author = text(raw.author).slice(0, 160);
   if (raw.published) body.published_at = text(raw.published).slice(0, 80);
   if (raw.duration) body.duration = text(raw.duration).slice(0, 40);
+  const tags = sourceTags(raw.tags);
   const { topic, ...content } = body;
-  return { ...body, id: hash([source, body.source_item_id]).slice(0, 24), content_hash: hash(content), captured_at: new Date().toISOString() };
+  return { ...body, ...(tags.length ? { tags } : {}), id: hash([source, body.source_item_id]).slice(0, 24), content_hash: hash(content), captured_at: new Date().toISOString() };
 }
 
 function composioBase(c) {
@@ -153,7 +161,7 @@ async function getSource(a, c) {
       return relay.results.map(row=>({...row,url:`https://www.bilibili.com/video/${row.id}`,modality:'video'}));
     }
     if (d.code !== 0) throw failure(`bilibili_code_${Number(d.code) || 'unknown'}`);
-    return list(d.data, 'result').flatMap(x => x.result_type === 'video' ? list(x, 'data') : x.bvid ? [x] : []).filter(x => /^BV[A-Za-z0-9]{10}$/.test(x.bvid)).map(x => ({ id: x.bvid, title: x.title, summary: x.description, url: `https://www.bilibili.com/video/${x.bvid}`, image: x.pic, author: x.author, published: epoch(x.pubdate), duration: x.duration, modality: 'video' }));
+    return list(d.data, 'result').flatMap(x => x.result_type === 'video' ? list(x, 'data') : x.bvid ? [x] : []).filter(x => /^BV[A-Za-z0-9]{10}$/.test(x.bvid)).map(x => ({ id: x.bvid, title: x.title, summary: x.description, url: `https://www.bilibili.com/video/${x.bvid}`, image: x.pic, author: x.author, published: epoch(x.pubdate), duration: x.duration, modality: 'video', tags: sourceTags(x.tag, x.tags) }));
   }
   if (a.source === 'hackernews') {
     const d = await request(url('https://hn.algolia.com/api/v1/search', { query: q, tags: 'story', hitsPerPage: String(n) }));
@@ -161,23 +169,23 @@ async function getSource(a, c) {
   }
   if (a.source === 'reddit') {
     const d = await composio(c, 'reddit', 'REDDIT_SEARCH_ACROSS_SUBREDDITS', { search_query: q, limit: n });
-    return list(d.data || d, 'children', 'posts', 'results').map(x => x.data || x).map(x => ({ id: x.id || x.name, title: x.title, summary: x.selftext || `${x.subreddit || ''} · ${Number(x.score) || 0} points`, url: x.permalink ? (x.permalink.startsWith('/') ? 'https://www.reddit.com' + x.permalink : x.permalink) : x.url, image: publicUrl(x.thumbnail), author: x.author, published: epoch(x.created_utc) }));
+    return list(d.data || d, 'children', 'posts', 'results').map(x => x.data || x).map(x => ({ id: x.id || x.name, title: x.title, summary: x.selftext || `${x.subreddit || ''} · ${Number(x.score) || 0} points`, url: x.permalink ? (x.permalink.startsWith('/') ? 'https://www.reddit.com' + x.permalink : x.permalink) : x.url, image: publicUrl(x.thumbnail), author: x.author, published: epoch(x.created_utc), tags: sourceTags(x.link_flair_text) }));
   }
   if (a.source === 'x') {
-    const d = await composio(c, 'twitter', 'TWITTER_RECENT_SEARCH', { query: q + ' -is:retweet', max_results: Math.max(10,n), tweet_fields: 'id,text,author_id,created_at', expansions: 'author_id' });
+    const d = await composio(c, 'twitter', 'TWITTER_RECENT_SEARCH', { query: q + ' -is:retweet', max_results: Math.max(10,n), tweet_fields: 'id,text,author_id,created_at,entities', expansions: 'author_id' });
     const users = list(d.includes, 'users');
-    return list(d, 'data', 'tweets').map(x => ({ id: x.id, title: text(x.text).slice(0, 110), summary: x.text, url: `https://x.com/i/status/${x.id}`, author: users.find(u => u.id === x.author_id)?.username, published: x.created_at }));
+    return list(d, 'data', 'tweets').map(x => ({ id: x.id, title: text(x.text).slice(0, 110), summary: x.text, url: `https://x.com/i/status/${x.id}`, author: users.find(u => u.id === x.author_id)?.username, published: x.created_at, tags: sourceTags((x.entities?.hashtags || []).map(tag => tag.tag)) }));
   }
   if (a.source === 'zhihu') {
     const d = await request(url('https://developer.zhihu.com/api/v1/content/' + (explore ? 'hot_list' : 'zhihu_search'), explore ? { Limit: String(n) } : { Query: q, Count: String(n) }), { headers: { Authorization: `Bearer ${p.ZHIHU_API_KEY}`, 'X-Request-Timestamp': String(Math.floor(Date.now() / 1000)) } });
     if (d.Code != null && String(d.Code) !== '0' || d.code != null && String(d.code) !== '0') throw failure('zhihu_provider_error');
-    return list(d.Data || d.data || d, 'Items', 'items', 'Results', 'results', 'List', 'list').map(x => ({ id: x.ContentID || x.contentID || x.id || x.Url, title: x.Title || x.title, summary: x.ContentText || x.contentText || x.Snippet || x.snippet || x.Summary || x.summary || x.Description, url: x.Url || x.url || x.Link, image: x.ThumbnailUrl || x.thumbnailUrl, author: x.AuthorName || x.authorName, published: x.EditTime || x.editTime }));
+    return list(d.Data || d.data || d, 'Items', 'items', 'Results', 'results', 'List', 'list').map(x => ({ id: x.ContentID || x.contentID || x.id || x.Url, title: x.Title || x.title, summary: x.ContentText || x.contentText || x.Snippet || x.snippet || x.Summary || x.summary || x.Description, url: x.Url || x.url || x.Link, image: x.ThumbnailUrl || x.thumbnailUrl, author: x.AuthorName || x.authorName, published: x.EditTime || x.editTime, tags: sourceTags(x.Tags || x.tags || x.Topics || x.topics || x.TopicNames) }));
   }
   if (a.source === 'applepodcasts') {
     let d;
     try { d = await request(url('https://itunes.apple.com/search', { term: q, country: /[\u3400-\u9fff]/.test(q) ? 'CN' : 'US', media: 'podcast', entity: 'podcast', limit: String(n) })); }
     catch (error) { if (error.sourceCode !== 'http_429' || !c.browserAcquire) throw error; d = await c.browserAcquire(a); }
-    return list(d, 'results').map(x => ({ id: x.collectionId, title: x.collectionName, summary: `播客节目 · ${(x.genres || []).join(' / ')} · ${Number(x.trackCount) || 0} episodes`, url: x.collectionViewUrl, image: x.artworkUrl600 || x.artworkUrl100, author: x.artistName, published: x.releaseDate }));
+    return list(d, 'results').map(x => ({ id: x.collectionId, title: x.collectionName, summary: `播客节目 · ${(x.genres || []).join(' / ')} · ${Number(x.trackCount) || 0} episodes`, url: x.collectionViewUrl, image: x.artworkUrl600 || x.artworkUrl100, author: x.artistName, published: x.releaseDate, tags: sourceTags(x.genres) }));
   }
   if (a.source === 'twitch') {
     let token = twitchTokens.get(c);
@@ -187,24 +195,24 @@ async function getSource(a, c) {
       (async () => { const games = await request(url('https://api.twitch.tv/helix/games', [['name', 'Science & Technology'], ['name', 'Software and Game Development'], ['name', 'Makers & Crafting']]), { headers }); const ids = list(games, 'data').map(x => x.id); if (!ids.length) return []; const d = await request(url('https://api.twitch.tv/helix/streams', [['first', String(n<=6?3:n)], ...ids.map(id => ['game_id', id])]), { headers }); return list(d, 'data'); })(),
       (async () => { const games = list(await request(url('https://api.twitch.tv/helix/games/top', { first: '10' }), { headers }), 'data'); const game = games.find(x => x.igdb_id) || games[0]; if (!game) return []; const d = await request(url('https://api.twitch.tv/helix/streams', { game_id: game.id, first: String(n<=6?1:n) }), { headers }); return list(d, 'data'); })()
     ]) : list(await request(url('https://api.twitch.tv/helix/search/channels', { query: q, first: String(n) }), { headers }), 'data');
-    const mapped = streamItems.filter(x => x.broadcaster_login || x.user_login).map(x => ({ id: x.id, title: x.title || x.display_name || x.user_name, summary: `${x.game_name || ''} · ${x.is_live === false ? '频道' : '直播'}`, url: `https://www.twitch.tv/${encodeURIComponent(x.broadcaster_login || x.user_login)}`, image: x.thumbnail_url?.replace('{width}', '640').replace('{height}', '360'), author: x.display_name || x.user_name, published: x.started_at, modality: 'video' }));
+    const mapped = streamItems.filter(x => x.broadcaster_login || x.user_login).map(x => ({ id: x.id, title: x.title || x.display_name || x.user_name, summary: `${x.game_name || ''} · ${x.is_live === false ? '频道' : '直播'}`, url: `https://www.twitch.tv/${encodeURIComponent(x.broadcaster_login || x.user_login)}`, image: x.thumbnail_url?.replace('{width}', '640').replace('{height}', '360'), author: x.display_name || x.user_name, published: x.started_at, modality: 'video', tags: sourceTags(x.tags) }));
     mapped.warnings = streamItems.warnings; return mapped;
   }
   if (a.source === 'github') {
     const since = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
     const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
-    const repositories = (async () => { const d = await request(url('https://api.github.com/search/repositories', { q: explore ? `created:>=${since}` : `${q} in:name,description`, sort: 'stars', order: 'desc', per_page: String(explore && n<=6 ? 2 : n) }), { headers }); return list(d, 'items').map(x => ({ id: 'repo-' + x.id, title: x.full_name, summary: x.description, url: x.html_url, author: x.owner?.login, published: x.updated_at })); })();
+    const repositories = (async () => { const d = await request(url('https://api.github.com/search/repositories', { q: explore ? `created:>=${since}` : `${q} in:name,description`, sort: 'stars', order: 'desc', per_page: String(explore && n<=6 ? 2 : n) }), { headers }); return list(d, 'items').map(x => ({ id: 'repo-' + x.id, title: x.full_name, summary: x.description, url: x.html_url, author: x.owner?.login, published: x.updated_at, tags: sourceTags(x.topics) })); })();
     if (!explore) return repositories;
     return partial([repositories, ...['openai/codex', 'microsoft/vscode'].map(async repo => { const d = await request(`https://api.github.com/repos/${repo}/releases/latest`, { headers }); return [{ id: 'release-' + d.id, title: `${repo} · ${d.name || d.tag_name}`, summary: d.body, url: d.html_url, author: d.author?.login, published: d.published_at }]; })]);
   }
   if (a.source === 'steam') {
-    const groups = await partial([730, 570, 440].map(async appid => { const d = await request(url('https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/', { appid: String(appid), count: String(n), ...(n>6?{maxlength:'1600'}:{}), format: 'json' })); return list(d.appnews, 'newsitems').map(x => ({ id: x.gid, title: x.title, summary: x.contents, url: x.url, author: x.author, published: epoch(x.date) })); }));
+    const groups = await partial([730, 570, 440].map(async appid => { const d = await request(url('https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/', { appid: String(appid), count: String(n), ...(n>6?{maxlength:'1600'}:{}), format: 'json' })); return list(d.appnews, 'newsitems').map(x => ({ id: x.gid, title: x.title, summary: x.contents, url: x.url, author: x.author, published: epoch(x.date), tags: sourceTags(x.tags) })); }));
     return groups.sort((a, b) => String(b.published).localeCompare(String(a.published)));
   }
   if (a.source === 'cnnews') return partial(FEEDS.map(async ([name, address]) => parseFeed(await request(address, { headers: { Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml' } }, false), name)));
   if (a.source === 'globalnews') {
     const calls = [];
-    if (p.GUARDIAN_API_KEY) calls.push((async () => { const d = await request(url('https://content.guardianapis.com/search', { ...(explore ? {} : { q }), 'order-by': explore ? 'newest' : 'relevance', 'page-size': String(n), 'show-fields': 'trailText,bodyText,byline,thumbnail', 'api-key': p.GUARDIAN_API_KEY })); if (d.response?.status !== 'ok') throw failure('guardian_provider_error'); return list(d.response, 'results').map(x => ({ id: x.id, title: x.webTitle, summary: x.fields?.trailText || x.fields?.bodyText, url: x.webUrl, image: x.fields?.thumbnail, author: x.fields?.byline, published: x.webPublicationDate })); })());
+    if (p.GUARDIAN_API_KEY) calls.push((async () => { const d = await request(url('https://content.guardianapis.com/search', { ...(explore ? {} : { q }), 'order-by': explore ? 'newest' : 'relevance', 'page-size': String(n), 'show-fields': 'trailText,bodyText,byline,thumbnail', 'show-tags': 'keyword', 'api-key': p.GUARDIAN_API_KEY })); if (d.response?.status !== 'ok') throw failure('guardian_provider_error'); return list(d.response, 'results').map(x => ({ id: x.id, title: x.webTitle, summary: x.fields?.trailText || x.fields?.bodyText, url: x.webUrl, image: x.fields?.thumbnail, author: x.fields?.byline, published: x.webPublicationDate, tags: sourceTags(x.tags) })); })());
     if (p.NEWSAPI_API_KEY) calls.push((async () => { const d = await request(url('https://newsapi.org/v2/' + (explore ? 'top-headlines' : 'everything'), { ...(explore ? {} : { q, sortBy: 'publishedAt' }), language: 'en', pageSize: String(n) }), { headers: { 'X-Api-Key': p.NEWSAPI_API_KEY } }); if (d.status !== 'ok') throw failure('newsapi_provider_error'); return list(d, 'articles').map(x => ({ id: x.url, title: x.title, summary: x.description || x.content, url: x.url, image: x.urlToImage, author: x.author || x.source?.name, published: x.publishedAt })); })());
     return partial(calls);
   }
@@ -231,7 +239,7 @@ function parseFeed(xml, author) {
   const tag = (s, names) => { for (const name of names) { const m = s.match(new RegExp('<' + name + '(?:\\s[^>]*)?>([\\s\\S]*?)<\\/' + name + '>', 'i')); if (m) return m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'); } return ''; };
   return [...xml.matchAll(/<(item|entry)\b[^>]*>([\s\S]*?)<\/\1>/gi)].slice(0, 50).map(([, , s]) => {
     const html = tag(s, ['content:encoded', 'content', 'description', 'summary']);
-    return { id: tag(s, ['guid', 'id']), title: tag(s, ['title']), summary: html, url: text(tag(s, ['link'])) || s.match(/<link\b[^>]*href=["']([^"']+)/i)?.[1], image: html.match(/<img\b[^>]*src=["']([^"']+)/i)?.[1] || s.match(/<(?:media:thumbnail|media:content|enclosure)\b[^>]*url=["']([^"']+)/i)?.[1], author: text(tag(s, ['dc:creator', 'author'])) || author, published: tag(s, ['pubDate', 'published', 'updated']) };
+    return { id: tag(s, ['guid', 'id']), title: tag(s, ['title']), summary: html, url: text(tag(s, ['link'])) || s.match(/<link\b[^>]*href=["']([^"']+)/i)?.[1], image: html.match(/<img\b[^>]*src=["']([^"']+)/i)?.[1] || s.match(/<(?:media:thumbnail|media:content|enclosure)\b[^>]*url=["']([^"']+)/i)?.[1], author: text(tag(s, ['dc:creator', 'author'])) || author, published: tag(s, ['pubDate', 'published', 'updated']), tags: sourceTags([...s.matchAll(/<category\b[^>]*>([\s\S]*?)<\/category>/gi)].map(match => match[1])) };
   });
 }
 

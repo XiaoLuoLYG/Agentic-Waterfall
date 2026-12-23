@@ -48,7 +48,7 @@ export class CloudStore {
   }
   async recordIfCurrent(kind,sessionId,data,sequence,owner=null) {
     const s=this.session(sessionId),row={...data,session_id:sessionId,participant_id:s.participant_id,record_kind:s.record_kind,id:randomUUID(),kind,available_at:new Date().toISOString(),schema_version:VERSION};
-    const inserted=await this.db.prepare("INSERT INTO events (id,user_id,session_id,kind,comparison_id,payload) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM events WHERE user_id=? AND session_id=? AND sequence>? AND kind IN ('command','feedback','feed_reset')) AND (? IS NULL OR EXISTS (SELECT 1 FROM active_operations WHERE user_id=? AND owner=?)) RETURNING sequence").bind(row.id,this.userId,sessionId,kind,row.comparison_id||null,JSON.stringify(row),this.userId,sessionId,sequence,owner,this.userId,owner).first();
+    const inserted=await this.db.prepare("INSERT INTO events (id,user_id,session_id,kind,comparison_id,payload) SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM events WHERE user_id=? AND session_id=? AND sequence>? AND kind='feed_reset') AND (? IS NULL OR EXISTS (SELECT 1 FROM active_operations WHERE user_id=? AND owner=?)) RETURNING sequence").bind(row.id,this.userId,sessionId,kind,row.comparison_id||null,JSON.stringify(row),this.userId,sessionId,sequence,owner,this.userId,owner).first();
     if(!inserted)return null;row.sequence=inserted.sequence;this.rows.push(row);return row;
   }
 }

@@ -19,7 +19,7 @@ test('remote client rejects redirects without following them in the Worker runti
  assert.equal(calls,1);
 });
 const request=()=>({job_id:randomUUID(),user_id:randomUUID(),session_id:randomUUID(),mode:'rating',context_hash:'a'.repeat(64),data_origin:'human',snapshot:{id:'frozen-input',captured_at:'2026-10-31T00:00:00.000Z',state:{profile:'explicit'},available_sources:[]},history:[]});
-const result=()=>({data_origin:'human',environment:{catalog_count:1109,source_sha256:{core:'hash'},public_input:{secret:'not in summary'}},methods:['waterfall','clawrec','i2agent','generic-agent','fixed-retrieval'].map(method_id=>({method_id,status:'submitted',method_version:'actual-entry-v1',slate:[{id:method_id,title:'public card',url:'https://example.test/'+method_id}],trace:[{receipt:{attempt_id:method_id,usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}}},{huge:'x'.repeat(100000)}],content_snapshot:{items:[{private_large:'not in summary'}]}}))});
+const result=()=>({data_origin:'human',environment:{catalog_count:60674,source_sha256:{core:'hash'},public_input:{secret:'not in summary'},candidate_pool:{corpus_sha256:'b'.repeat(64),candidate_set_sha256:'c'.repeat(64),sampler_version:'positive-tags-10-title-10-v1'},candidate_ids:Array.from({length:200},(_,i)=>`content:${i}`),candidate_audit:{positive_evidence_count:2,groups:[]}},methods:['waterfall','clawrec','i2agent','generic-agent','fixed-retrieval'].map(method_id=>({method_id,status:'submitted',method_version:'actual-entry-v1',slate:[{id:method_id,title:'public card',url:'https://example.test/'+method_id}],trace:[{receipt:{attempt_id:method_id,usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}}},{huge:'x'.repeat(100000)}],content_snapshot:{items:[{private_large:'not in summary'}]}}))});
 const call=(service,path,body,auth=token)=>service.handler(new Request('http://127.0.0.1'+path,{method:body?'POST':'GET',headers:{authorization:`Bearer ${auth}`,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})}));
 
 test('durable authenticated jobs are idempotent and return a small summary plus verified gzip',async()=>{
@@ -29,7 +29,8 @@ test('durable authenticated jobs are idempotent and return a small summary plus 
   assert.equal((await call(service,'/v1/info',null,'wrong')).status,401);
   const input=request();assert.equal((await call(service,'/v1/jobs',input)).status,202);await service.idle();
   const poll=await (await call(service,`/v1/jobs/${input.job_id}`)).json();assert.equal(poll.status,'succeeded');assert.equal(poll.user_id,input.user_id);assert.equal(poll.session_id,input.session_id);assert.equal(poll.summary.methods.length,5);assert.equal(poll.summary.costs.total_tokens,15);assert.equal(poll.summary.run_id,input.job_id);assert.equal(poll.summary.artifact_version,'awf-research-artifact/1');
-  assert.ok(JSON.stringify(poll).length<10000);assert.ok(!JSON.stringify(poll).includes('not in summary'));assert.equal(runs,1);
+  assert.equal(poll.summary.environment.candidate_ids.length,200);assert.equal(poll.summary.environment.candidate_pool.sampler_version,'positive-tags-10-title-10-v1');
+  assert.ok(JSON.stringify(poll).length<100000);assert.ok(!JSON.stringify(poll).includes('not in summary'));assert.equal(runs,1);
   assert.equal((await call(service,'/v1/jobs',input)).status,200);assert.equal(runs,1);
   assert.equal((await call(service,'/v1/jobs',{...input,user_id:randomUUID()})).status,409);assert.equal((await call(service,'/v1/jobs',{...input,mode:'blind'})).status,409);
   const response=await call(service,`/v1/jobs/${input.job_id}/artifact`),compressed=Buffer.from(await response.arrayBuffer());assert.equal(response.headers.get('content-encoding'),null);assert.equal(compressed.length,poll.artifact.size);assert.equal(createHash('sha256').update(compressed).digest('hex'),poll.artifact.sha256);assert.equal(JSON.parse(gunzipSync(compressed)).methods.length,5);
@@ -80,6 +81,24 @@ test('UTF-8 request chunks remain exact and corrupted artifacts are rejected',as
   const artifact=resolve(dir,'jobs',input.job_id,'artifact.json.gz');writeFileSync(artifact,'corruption');assert.equal((await call(service,`/v1/jobs/${input.job_id}/artifact`)).status,500);
   t.mock.method(globalThis,'fetch',async()=>new Response(new Uint8Array([31,139,1]),{headers:{'X-Job-Id':input.job_id,'X-Artifact-Size':'3','X-Artifact-Sha256':'0'.repeat(64)}}));
   const backend=createRemoteResearchBackend({url:'http://127.0.0.1',token});await assert.rejects(()=>backend.artifact(input.job_id),/checksum/);
+ }finally{await service.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('candidate preview is read-only and does not reveal or start on the 200 cards',async()=>{
+ const dir=mkdtempSync(resolve(tmpdir(),'research-preview-'));let runs=0;
+ const cards=Array.from({length:240},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'test',title:i===1?'量子相机':`Card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,modality:'text',origin:'frozen_pool'}));
+ const records=cards.map(card=>({card,tags:card.content_id==='content:0'?['camera']:[]}));
+ const candidatePool={cards,byContentId:new Map(records.map(row=>[row.card.content_id,row])),byContentHash:new Map(records.map(row=>[row.card.content_hash,row])),byAlias:new Map(),tagCards:new Map([['camera',cards.slice(20,40)]]),tagFrequency:new Map([['camera',20]]),termFrequency:new Map([['量子',15],['子相',15],['相机',15]]),search:cards.map(card=>({card,title:Number(card.content_hash)>0&&Number(card.content_hash)<16?new Set(['量子','子相','相机']):new Set(),summary:new Set()})),lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:cards.length,selected_sources:['test']}};
+ const service=await createResearchService({dataDir:dir,token,candidatePool,runner:async()=>{runs++;return result();}});
+ try{
+  const previewBody={user_id:randomUUID(),context_hash:'a'.repeat(64),public_input:{evidence:[{id:'liked',type:'feedback',value:'like',content_hash:'0',title:'Camera',event_time:'2026-03-02T00:00:00Z'},{id:'opened',type:'open',content_hash:'1',title:'量子相机',event_time:'2026-03-01T00:00:00Z'}]}};
+  const response=await call(service,'/v1/candidates/preview',previewBody);assert.equal(response.status,200);const body=await response.json();
+  assert.equal(body.candidate_ids.length,20);assert.equal(body.basis.tag_recall_total,10);assert.equal(body.basis.title_recall_total,10);assert.equal(body.basis.random_fill_count,0);assert.equal(body.basis.candidate_count,20);
+  assert.equal(body.basis.positives[0].match,'content_hash');assert.equal(body.basis.positives[0].tags[0],'camera');assert.deepEqual(body.basis.positives[1].keywords,['量子','子相','相机']);
+  assert.equal(JSON.stringify(body.basis).includes('"candidate_ids"'),false);assert.equal(JSON.stringify(body).includes('Summary 20'),false);assert.equal(runs,0);
+  assert.equal((await call(service,'/v1/candidates/preview',{...previewBody,extra:true})).status,400);
+  const bare=await createResearchService({dataDir:dir+'-bare',token,runner:async()=>result()});
+  try{assert.equal((await call(bare,'/v1/candidates/preview',previewBody)).status,409);}finally{await bare.close();rmSync(dir+'-bare',{recursive:true,force:true});}
  }finally{await service.close();rmSync(dir,{recursive:true,force:true});}
 });
 

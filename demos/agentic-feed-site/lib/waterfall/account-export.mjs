@@ -1,10 +1,10 @@
 import {createHash} from 'node:crypto';
 import {check} from './core.mjs';
-import {publicStudy,researchStopped} from './research.mjs';
+import {groupSealed,researchStopped} from './research.mjs';
 const keys={contents:'content_version_id',participants:'participant_id',profiles:'profile_id',sessions:'session_id',events:'event_id',contexts:'context_id',runs:'run_id',slates:'slate_id',studies:'study_id',questions:'question_id',presentations:'presentation_id',ratings:'rating_id',blind_choices:'blind_choice_id',model_calls:'model_call_id',tool_calls:'tool_call_id'};
 export function exportableAccountRows(store){
  const studies=store.rows.filter(row=>row.kind==='research_study'||row.kind==='comparison');
- const finished=studies.filter(row=>{if(row.kind==='comparison')return researchStopped(store,row.id)||store.rows.some(answer=>answer.kind==='evaluation'&&answer.comparison_id===row.id);const view=publicStudy(store,row);return view.stopped||view.completed===view.total;});
+ const finished=studies.filter(row=>{if(row.kind==='comparison')return researchStopped(store,row.id)||store.rows.some(answer=>answer.kind==='evaluation'&&answer.comparison_id===row.id);return groupSealed(store,row);});
  const ids=new Set(finished.map(row=>row.id)),preps=new Set(finished.map(row=>row.preparation_id));
  const rows=store.rows.filter(row=>{
   if(['research_study','comparison'].includes(row.kind))return ids.has(row.id);

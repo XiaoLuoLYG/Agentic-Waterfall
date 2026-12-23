@@ -7,7 +7,7 @@ export const VARIANTS=['full','no_expression','no_behavior','fixed_workflow','no
 const clone=x=>structuredClone(x);
 const check=(value,message)=>{if(!value)throw new Error(message);};
 const rankingError=(message,details)=>{throw Object.assign(new Error(message),{details});};
-const recoverableRankingFailure=r=>r.status==='failed'&&r.kind==='recommend'&&['invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_many_recommendations','invalid_delivery'].includes(r.error);
+const recoverableRankingFailure=r=>r.status==='failed'&&r.kind==='recommend'&&['invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_few_recommendations','too_many_recommendations','invalid_delivery'].includes(r.error);
 const pick=(obj,fields)=>Object.fromEntries(fields.filter(k=>obj[k]!==undefined).map(k=>[k,clone(obj[k])]));
 const itemFields=['id','title','text','abstract','category','tags','source_id','content_type','url','published_at','available_at','content_hash','duration_ms','retrieval_score','retrieval_backend','retrieval_query','retrieval_rank'];
 const publicItem=item=>{check(item&&typeof item.id==='string','item_id_required'); return pick(item,itemFields);};
@@ -17,15 +17,32 @@ const visible=(record,cutoff)=>{
 };
 const words=text=>(String(text||'').toLowerCase().match(/[\p{L}\p{N}]+/gu)||[]);
 
-export function normalizeDecision(raw,candidates=[]) {
+export function normalizeDecision(raw,candidates=[],{shortlistIndices=null,tailIds=null}={}) {
   const decision=clone(raw),repairs=[];
   if(Array.isArray(decision?.actions))for(const a of decision.actions) {
     if(!a||typeof a!=='object')continue;
     for(const field of ['evidence_refs','depends_on'])if(a[field]===undefined){a[field]=[];repairs.push({action_id:a.action_id,field,operation:'missing_optional_array_to_empty'});}
+    const scores=a.arguments?.candidate_scores;
+    if(a.kind==='recommend'&&!a.arguments?.ordered_item_ids&&!a.arguments?.ordered_candidate_indices&&Array.isArray(scores)&&scores.length){
+      const parsed=scores.map((entry,pos)=>Array.isArray(entry)?{idx:entry[0],score:Number(entry[1]),pos}:{idx:entry?.candidate_index,score:Number(entry?.score),pos});
+      if(parsed.every(item=>Number.isInteger(item.idx)&&Number.isFinite(item.score))){
+        parsed.sort((x,y)=>y.score-x.score||x.idx-y.idx||x.pos-y.pos);
+        a.arguments.ordered_candidate_indices=parsed.map(item=>item.idx);
+        delete a.arguments.candidate_scores;
+        repairs.push({action_id:a.action_id,field:'candidate_scores',operation:'candidate_scores_to_indices'});
+      }
+    }
     const indices=a.arguments?.ordered_candidate_indices;
     if(a.kind==='recommend'&&!a.arguments?.ordered_item_ids&&Array.isArray(indices)){
       const byIndex=new Map(candidates.map((candidate,index)=>[candidate.candidate_index??index+1,candidate.id]));
-      if(indices.every(index=>Number.isInteger(index)&&byIndex.has(index))){a.arguments.ordered_item_ids=indices.map(index=>byIndex.get(index));delete a.arguments.ordered_candidate_indices;repairs.push({action_id:a.action_id,field:'ordered_candidate_indices',operation:'candidate_indices_to_ids'});}
+      if(shortlistIndices&&Array.isArray(tailIds)){
+        const reqSet=new Set(shortlistIndices);
+        if(indices.length===reqSet.size&&new Set(indices).size===reqSet.size&&indices.every(idx=>Number.isInteger(idx)&&reqSet.has(idx))){
+          a.arguments.ordered_item_ids=[...indices.map(idx=>byIndex.get(idx)),...tailIds];
+          delete a.arguments.ordered_candidate_indices;
+          repairs.push({action_id:a.action_id,field:'ordered_candidate_indices',operation:'shortlist_indices_spliced_to_full_ids'});
+        }
+      }else if(indices.every(index=>Number.isInteger(index)&&byIndex.has(index))){a.arguments.ordered_item_ids=indices.map(index=>byIndex.get(index));delete a.arguments.ordered_candidate_indices;repairs.push({action_id:a.action_id,field:'ordered_candidate_indices',operation:'candidate_indices_to_ids'});}
     }
   }
   return {decision,repairs};
@@ -98,6 +115,7 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
   const p={mode:'acquire',top_k:5,require_full_ranking:false,max_model_calls:3,max_tool_calls:10,max_acquired_items:100,max_output_tokens:4096,...input.protocol};
   check(['acquire','fixed_candidates'].includes(p.mode),'invalid_mode');
   for(const key of ['top_k','max_model_calls','max_tool_calls','max_acquired_items','max_output_tokens'])check(Number.isInteger(p[key])&&p[key]>=0,`invalid_${key}`);
+  if(p.min_slate!==undefined)check(Number.isInteger(p.min_slate)&&p.min_slate>=1&&p.min_slate<=p.top_k,'invalid_min_slate');
   const catalog=(input.catalog||[]).filter(x=>visible(x,o.observed_at)).map(publicItem);
   const pool=new Map(o.environment.candidate_pool.map(x=>[x.id,x]));
   check(pool.size===o.environment.candidate_pool.length,'duplicate_candidate_ids');
@@ -124,7 +142,7 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
       if(copy.result?.items){copy.result.item_ids=copy.result.items.map(x=>x.id);delete copy.result.items;}
       return copy;
     });
-    return {...clone(o),user_state:clone(o.user_state),environment:{...clone(o.environment),candidate_pool:[...pool.values()].map((item,index)=>({...clone(item),candidate_index:index+1})),tool_results:toolResults,pending_acquisitions:[...pendingAcquisitions.values()].map(clone),budget:{max_tool_calls:p.max_tool_calls,remaining_tool_calls:remainingToolCalls(),max_acquired_items:p.max_acquired_items,remaining_acquired_items:p.max_acquired_items-acquired.size},recommendation_constraints:{mode:p.mode,top_k:p.top_k,require_full_ranking:p.require_full_ranking,candidate_count:pool.size,candidate_index_range:[1,pool.size],allowed_candidate_indices:Array.from({length:pool.size},(_,index)=>index+1),acquire_enabled:variant!=='no_acquire'&&(p.mode!=='fixed_candidates'||!!acquire),state_update_enabled:variant!=='frozen_state',history_lookup_enabled:!!lookupHistory}}};
+    return {...clone(o),user_state:clone(o.user_state),environment:{...clone(o.environment),candidate_pool:[...pool.values()].map((item,index)=>({...clone(item),candidate_index:index+1})),tool_results:toolResults,pending_acquisitions:[...pendingAcquisitions.values()].map(clone),budget:{max_tool_calls:p.max_tool_calls,remaining_tool_calls:remainingToolCalls(),max_acquired_items:p.max_acquired_items,remaining_acquired_items:p.max_acquired_items-acquired.size},recommendation_constraints:{mode:p.mode,top_k:p.top_k,require_full_ranking:p.require_full_ranking,candidate_count:pool.size,candidate_index_range:[1,pool.size],allowed_candidate_indices:Array.from({length:pool.size},(_,index)=>index+1),acquire_enabled:variant!=='no_acquire'&&(p.mode!=='fixed_candidates'||!!acquire),state_update_enabled:variant!=='frozen_state',history_lookup_enabled:!!lookupHistory,...(Number.isInteger(p.min_slate)&&p.min_slate>0&&!p.require_full_ranking?{min_slate:p.min_slate}:{})}}};
   }
   function validateAcquire(a){
     check(Number.isInteger(a.limit)&&a.limit>0,'invalid_acquire_limit');
@@ -159,7 +177,9 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
   function validateRecommendation(a){
       let ids=a.ordered_item_ids;
       const candidateIds=[...pool.keys()],indexById=new Map(candidateIds.map((id,index)=>[id,index+1]));
-      const bounds={candidate_count:pool.size,candidate_index_range:[1,pool.size],required_count:p.require_full_ranking?fixedIds.size:null,max_count:p.require_full_ranking?fixedIds.size:p.top_k};
+      const floor=!p.require_full_ranking&&Number.isInteger(p.min_slate)&&p.min_slate>0?p.min_slate:null;
+      const minimum=floor&&pool.size<floor&&remainingToolCalls()===0?pool.size:floor;
+      const bounds={candidate_count:pool.size,candidate_index_range:[1,pool.size],required_count:p.require_full_ranking?fixedIds.size:null,max_count:p.require_full_ranking?fixedIds.size:p.top_k,...(minimum?{min_count:minimum}:{})};
       if(!ids&&Array.isArray(a.ordered_candidate_indices)){
         const indices=a.ordered_candidate_indices;
         const byIndex=new Map(candidateIds.map((id,index)=>[index+1,id]));
@@ -191,6 +211,7 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
       if(details.unknown_item_ids.length)rankingError('unacquired_recommendation',details);
       if(p.require_full_ranking){if(ids.length!==fixedIds.size||!ids.every(id=>fixedIds.has(id)))rankingError('incomplete_ranking',details);}
       else if(ids.length>p.top_k)rankingError('too_many_recommendations',details);
+      else if(minimum&&ids.length<minimum)rankingError('too_few_recommendations',{...details,message:minimum<floor?`Only ${pool.size} candidates are available and no tool calls remain. Recommend every available candidate.`:`Deliver at least ${floor} items and at most ${p.top_k}. Acquire more candidates when the pool is smaller.`});
       if(!['append','replace_pending'].includes(a.delivery))rankingError('invalid_delivery',{...details,allowed_deliveries:['append','replace_pending']});
   }
   function validateDecision(decision){
@@ -205,6 +226,10 @@ export function createRuntime(input,{variant='full',acquire,lookupHistory,onActi
       else if(action?.kind==='recommend'){
         if(!waitsForAcquire(action.depends_on))validateRecommendation(action.arguments);
         else if(!['append','replace_pending'].includes(action.arguments.delivery))rankingError('invalid_delivery',{allowed_deliveries:['append','replace_pending']});
+      }
+      else if(action?.kind==='idle'&&['keep','end_task'].includes(action.arguments?.mode)){
+        const required=!p.require_full_ranking&&Number.isInteger(p.min_slate)&&p.min_slate>0?(pool.size<p.min_slate&&remainingToolCalls()===0?pool.size:p.min_slate):0;
+        if(required>0&&ranking.length<required&&!actions.some(item=>item?.kind==='recommend'&&!actionHashes.has(item.action_id)))rankingError('slate_required',{min_count:required,received_count:ranking.length,message:`Recommend ${required} candidates already in the pool before ending. A missing close match is not a reason to submit an empty slate.`});
       }
       else if(action?.kind==='update_state'){
         if(!Array.isArray(action.arguments.edits)||action.arguments.edits.some(edit=>!edit||!['upsert','set_status'].includes(edit.op)))
@@ -397,12 +422,26 @@ function currentRequirements(observation){
   return digest(records.sort((a,b)=>String(a.id).localeCompare(String(b.id))).map(r=>[r.id,r.kind,r.key,r.value,r.scope,r.scope_id]));
 }
 
-const feedRequirementGuidance=' For an open feed, use the strongest supported current task and applicable constraints to drive search and ranking. When a request or sustained behavior changes what to serve now, record the new purpose as a task; retain older interests and mark completion only when supported. Write material changes first and decide dependent searches or recommendations after the state update returns. Review the pending queue under the new requirements. Independent actions can still run together.';
+const feedRequirementGuidance=' For an open feed, read the user\'s words before treating a task as exclusive. A request for some of a topic is a relative adjustment: include that topic and keep other supported interests in both search and the slate. Record it as a task that adds the topic alongside retained interests. Do not write or follow a task that organizes the whole feed around the new topic unless the user explicitly asked for only that topic this round. An explicit exclusive request may use the whole acquisition budget for one topic, and only for the current slate. Otherwise use part of the acquisition budget for the new topic and part for retained interests or broad discovery. A one-shot request is satisfied once a slate containing it has been delivered. On a later refresh, mark that task completed before searching, even when its stored wording sounds exclusive, and keep repeated engagement only as a tentative preference that still leaves room for older interests. A few opens or likes do not replace those interests. Write material state changes first and decide dependent searches or recommendations after the state update returns. Review the pending queue under the new requirements. Independent actions can still run together.';
+
+function isPositiveEngagement(e){
+  if(!e||typeof e!=='object')return false;
+  const t=String(e.type||'').toLowerCase();
+  if(['like','save','follow','click','open'].includes(t))return true;
+  const p=e.payload;
+  if(!p||typeof p!=='object')return false;
+  if(p.long_view===1||p.long_view===true)return true;
+  if(p.is_like===1||p.is_follow===1||p.is_forward===1||p.is_comment===1)return true;
+  if(typeof p.watch_ratio==='number'&&p.watch_ratio>2)return true;
+  if(typeof p.review?.stars==='number'&&p.review.stars>=4)return true;
+  if(typeof p.rating==='number'&&p.rating>=4)return true;
+  return false;
+}
 
 export async function runEpisode(input,{experiment,variant='full',decide,acquire,lookupHistory,onAction,modelCall,systemPrompt=SYSTEM_PROMPT,taskInstructions}={}) {
   const start=Date.now(),modelCalls=[],normalizations=[];let error=null,callsIssued=0,partialTask=null,partialAttempted=false,formatFeedback=null,runtime;
   const phases=variant==='fixed_workflow'?['update_state','acquire','recommend']:null;
-  const actionInputs=new Map();let recommendation,ending;
+  const actionInputs=new Map();let recommendation,ending,shortlistVerified=false,initialRanking=null,batchChunks=null,batchCursor=0,batchScores=new Map();
   const acquiredEvidence=observation=>observation.environment.tool_results.filter(r=>r.kind==='acquire'&&r.status==='success').map(r=>r.action_id);
   const reviewedOutput=(result,snapshot)=>{
     const requirements=currentRequirements(snapshot);
@@ -418,9 +457,94 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
       partialAttempted=true;partialTask=perform(undefined,true).catch(error=>{const call=modelCalls.findLast(entry=>entry.context?.other_acquisitions_pending);if(call&&!call.error)call.error=error.message;});
     }
   }});
-  const messagesFor=(observation,context,extra='')=>[{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation,context:{...context,...(taskInstructions?{task_instructions:taskInstructions}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:observation.environment.candidate_pool.length,recommendation_contract:{order_field:'ordered_candidate_indices',count:observation.environment.recommendation_constraints.require_full_ranking?observation.environment.candidate_pool.length:runtime.protocol.top_k,delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'},recommendation:`${observation.environment.recommendation_constraints.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'} Use only allowed_candidate_indices for ordered_candidate_indices. ${observation.environment.recommendation_constraints.require_full_ranking?'Include every listed candidate index exactly once.':'Follow top_k for the delivery count.'} Return complete action JSON.`}}})}];
-  async function requestDecision(observation,context,extra){
-    const feedback=formatFeedback,messages=messagesFor(observation,context,extra);
+  const presentObservation=(observation,verifyMode=false,batchSlice=null)=>{
+    const view=clone(observation);
+    const events=view.behavior_events;
+    const toolResults=view.environment?.tool_results||[];
+    const stateUpdated=toolResults.some(r=>r?.kind==='update_state'&&r?.status==='success');
+    const hasLookup=toolResults.some(r=>r?.kind==='lookup_history'&&r?.status==='success');
+    const rcPre=view.environment?.recommendation_constraints;
+    const isFixedFullView=rcPre?.mode==='fixed_candidates'&&rcPre?.require_full_ranking;
+    const longHistory=Array.isArray(events)&&events.length>20&&JSON.stringify(events).length>60000;
+    if(longHistory&&stateUpdated&&!hasLookup){
+      if(isFixedFullView){
+        const keepIdx=new Set(),posIdx=[];
+        for(let i=0;i<events.length;i++)if(isPositiveEngagement(events[i]))posIdx.push(i);
+        for(const i of posIdx.slice(-40))keepIdx.add(i);
+        for(let i=Math.max(0,events.length-20);i<events.length;i++)keepIdx.add(i);
+        const retained=[...keepIdx].sort((a,b)=>a-b).map(i=>events[i]);
+        view.behavior_events={description:`Your user_state summarizes the full ${events.length}-event history (use lookup_history if you need to recheck any earlier event). Below are ${retained.length} retained behavior events (up to 40 most recent positive-engagement events plus the 20 most recent events) in chronological order.`,total_events:events.length,recent_20_events:retained};
+      }else{
+        view.behavior_events={description:`Your user_state already summarizes the full ${events.length}-event history (use lookup_history if you need to recheck any earlier event). Below are the 20 most recent behavior events in chronological order.`,total_events:events.length,recent_20_events:events.slice(-20)};
+      }
+    }
+    let shortlistMeta=null;
+    if(Array.isArray(view.environment?.candidate_pool)){
+      const cleaned=view.environment.candidate_pool.map(({candidate_index,content_hash,...rest})=>({...(candidate_index!==undefined?{candidate_index}:{}),...rest}));
+      if(batchSlice){
+        const sliceItems=batchSlice.indices.map(idx=>cleaned[idx-1]);
+        view.environment.candidate_pool=sliceItems;
+        view.environment.recommendation_constraints={...view.environment.recommendation_constraints,candidate_count:sliceItems.length,allowed_candidate_indices:batchSlice.indices};
+      }else if(verifyMode&&Array.isArray(initialRanking)&&initialRanking.length===cleaned.length){
+        const M=Math.min(20,cleaned.length);
+        const byId=new Map(cleaned.map(item=>[item.id,item]));
+        const topIds=initialRanking.slice(0,M),tailIds=initialRanking.slice(M);
+        const shortlistItems=topIds.map((id,rank)=>({preliminary_rank:rank+1,...(batchScores.has(byId.get(id)?.candidate_index)?{preliminary_score:batchScores.get(byId.get(id).candidate_index)}:{}),...byId.get(id)}));
+        const shortlistIndices=shortlistItems.map(item=>item.candidate_index);
+        view.environment.candidate_pool=shortlistItems;
+        view.environment.recommendation_constraints={...view.environment.recommendation_constraints,candidate_count:shortlistItems.length,allowed_candidate_indices:shortlistIndices};
+        shortlistMeta={M,shortlistIndices,tailIds};
+      }else{
+        view.environment.candidate_pool=cleaned;
+      }
+    }
+    return {view,longHistory,stateUpdated,shortlistMeta};
+  };
+  const messagesFor=(observation,context,extra='',verifyMode=false,batchSlice=null)=>{
+    const {view,longHistory,stateUpdated,shortlistMeta}=presentObservation(observation,verifyMode,batchSlice);
+    const rc=observation.environment.recommendation_constraints;
+    const poolN=observation.environment.candidate_pool.length,toolsLeft=observation.environment.budget?.remaining_tool_calls??0,rankAvailable=!!rc.min_slate&&poolN<rc.min_slate&&toolsLeft===0;
+    const isFixedFull=rc.mode==='fixed_candidates'&&rc.require_full_ranking;
+    const hasEvents=Array.isArray(observation.behavior_events)&&observation.behavior_events.length>0;
+    const isColdStart=isFixedFull&&!hasEvents&&!(observation.dialogue?.length)&&!(observation.user_state?.records||[]).some(r=>['preference','task','constraint'].includes(r.kind));
+    const useScores=!!batchSlice||(!verifyMode&&((isFixedFull&&poolN>25)||(!isFixedFull&&taskInstructions?.recommendation?.order_field==='candidate_scores')));
+    const needStateFirst=!verifyMode&&!batchSlice&&isFixedFull&&rc.state_update_enabled&&hasEvents&&!stateUpdated&&(poolN>25||longHistory);
+    const forceStateOnly=needStateFirst&&poolN>25;
+    const twoStep=needStateFirst?(forceStateOnly?' STEP 1 (STATE SYNTHESIS ONLY): Call update_state ONLY in this response (do NOT output a recommend action yet). Synthesize a calibrated user profile from the history capturing primary and secondary specific interests (exact subtopics, creators/authors/brands, styles, formats), recent shifts, and weak or disliked patterns, citing exact visible evidence_refs. Candidate scoring starts in the next turn.':' First call update_state ONLY (with status="active", without recommend in the same call) to synthesize a calibrated account of the user from the history: capture primary and secondary specific interests (exact subtopics, creators/authors/brands, styles, formats), recent shifts, and weak or disliked patterns, citing exact visible evidence_refs; then in subsequent calls evaluate and rank the candidates.'):'';
+    const coldStartNote=isColdStart?' COLD-START CALIBRATION: No personal history, dialogue, or preference records exist for this user. Do not invent niche personal tastes or over-rank obscure low-sample items; rank candidates by broad mainstream appeal, aggregate public engagement volume (e.g., review, rating, or view counts), solid overall quality ratings, and active status.':'';
+    const inst=taskInstructions?clone(taskInstructions):undefined;
+    if(inst?.recommendation){
+      if(batchSlice){
+        inst.recommendation.order_field='candidate_scores';
+        inst.recommendation.count=batchSlice.indices.length;
+        inst.recommendation.coverage=`Score ONLY the ${batchSlice.indices.length} candidates currently listed in candidate_pool (batch ${batchSlice.batchIndex+1}/${batchSlice.totalBatches}).`;
+      }else if(verifyMode){
+        inst.recommendation.order_field='ordered_candidate_indices';
+        if(shortlistMeta)inst.recommendation.count=shortlistMeta.M;
+      }else if(useScores)inst.recommendation.order_field='candidate_scores';
+      else if(isFixedFull)inst.recommendation.order_field='ordered_candidate_indices';
+    }
+    let recContract,recInstr;
+    if(forceStateOnly){
+      recContract={step:'update_state_only',required_action:'update_state',do_not_recommend_yet:true,instruction:'Call update_state ONLY (status="active") to synthesize the user profile from the full visible history. Do not include a recommend action in this turn; bounded candidate scoring follows immediately in the next turn.'};
+      recInstr=`${twoStep} Return complete action JSON containing update_state only.`;
+    }else if(batchSlice){
+      recContract={order_field:'candidate_scores',count:batchSlice.indices.length,batch:`${batchSlice.batchIndex+1}/${batchSlice.totalBatches}`,allowed_batch_indices:batchSlice.indices,delivery:['replace_pending','append'],instruction:`Bounded-batch scoring (${batchSlice.batchIndex+1}/${batchSlice.totalBatches}): score ONLY these ${batchSlice.indices.length} candidates listed in candidate_pool using their exact candidate_index values (${batchSlice.indices[0]}..${batchSlice.indices[batchSlice.indices.length-1]}) on an absolute 0-100 rubric (90-100: direct strong match to user's core specific interests/creators/entities; 70-89: clear relevant match; 40-69: moderate/secondary match; 15-39: weak/generic; 0-14: clear mismatch/disliked; spread scores apart; no reason strings). Return candidate_scores as compact [candidate_index, score] pairs for every listed candidate_index in this batch exactly once.`};
+      recInstr=`Score ONLY the ${batchSlice.indices.length} candidates in this batch (candidate_index ${batchSlice.indices[0]}..${batchSlice.indices[batchSlice.indices.length-1]}) in candidate_scores (delivery="replace_pending"). Return complete action JSON.`;
+    }else if(verifyMode&&shortlistMeta){
+      recContract={order_field:'ordered_candidate_indices',count:shortlistMeta.M,delivery:['replace_pending','append'],allowed_shortlist_indices:shortlistMeta.shortlistIndices,instruction:`Cross-batch shortlist verification step: compare ONLY these ${shortlistMeta.M} top-scoring shortlisted candidates head-to-head against the user's synthesized preferences and concrete behavioral evidence. Reconcile any cross-batch score drift, separate strong specific matches from superficial keyword/category overlap, reconsider weak top placements against stronger lower-ranked alternatives, and return ordered_candidate_indices containing every listed candidate_index in this shortlist exactly once in final best-to-worst order (supply delivery="replace_pending").`};
+      recInstr=`Finalize the head-to-head order of the ${shortlistMeta.M} shortlisted candidates using their exact candidate_index values from candidate_pool. Include every shortlisted candidate_index exactly once. Return complete action JSON.`;
+    }else if(useScores){
+      recContract={order_field:'candidate_scores',count:poolN,delivery:['replace_pending','append'],instruction:'Return candidate_scores as compact [candidate_index, score] integer pairs in sequential order [[1,s1],[2,s2],...,[N,sN]] (score 0-100: 80-100 strong match, 40-79 moderate, 0-39 weak; spread apart to avoid ties; no reason strings). Supply delivery explicitly. The runtime deterministically sorts by descending score.'};
+      recInstr=`${rc.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'}${twoStep}${coldStartNote} Score every allowed candidate_index 1..N once in candidate_scores. Return complete action JSON.`;
+    }else{
+      recContract={order_field:'ordered_candidate_indices',count:rc.require_full_ranking?poolN:runtime.protocol.top_k,...(rc.min_slate?{min_count:rankAvailable?poolN:rc.min_slate}:{}),delivery:['replace_pending','append'],instruction:'Copy candidate_index values from the current candidate_pool. Supply delivery explicitly and every index once. The id and item_id fields are not candidate indices.'};
+      recInstr=`${rc.mode==='fixed_candidates'?'Rank the supplied candidates using visible history and candidate evidence.':'Update the next feed slate using current requirements and supported interests; distinguish relative adjustments from exclusive requests.'}${twoStep}${coldStartNote} Use only allowed_candidate_indices for ordered_candidate_indices. ${rc.require_full_ranking?'Include every listed candidate index exactly once.':rc.min_slate?(rankAvailable?`Only ${poolN} candidates are available and no tool calls remain. Recommend every available candidate.`:`Deliver at least ${rc.min_slate} items and at most top_k. A shorter list is rejected.`):'Follow top_k for the delivery count.'} Return complete action JSON.`;
+    }
+    return {shortlistMeta,messages:[{role:'system',content:systemPrompt+extra},{role:'user',content:JSON.stringify({observation:view,context:{...context,...(inst?{task_instructions:inst}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),output_requirements:{candidate_count:view.environment.candidate_pool.length,recommendation_contract:recContract,recommendation:recInstr}}})}]};
+  };
+  async function requestDecision(observation,context,extra,verifyMode=false,batchSlice=null){
+    const feedback=formatFeedback,{messages,shortlistMeta}=messagesFor(observation,context,extra,verifyMode,batchSlice);
     const entry={input:observation,context,messages};modelCalls.push(entry);let receipt;
     try{receipt=await modelCall({messages,temperature:0.3,max_tokens:runtime.protocol.max_output_tokens,response_format:{type:'json_object'}},{experiment});}
     catch(e){Object.assign(entry,e.receipt,{error:e.message});throw e;}
@@ -432,32 +556,94 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
       throw Object.assign(new Error(entry.error),{recoverableModelFormat:true});
     }
     if(formatFeedback===feedback)formatFeedback=null;
-    entry.parsed_output=decision;return decision;
+    entry.parsed_output=decision;return {decision,shortlistMeta};
   }
-  async function perform(phase,partial=false){
+  async function perform(phase,partial=false,verifyMode=false,batchSlice=null){
     const observation=runtime.snapshot(),index=callsIssued++,feedback=formatFeedback;let executionIndex=index;
-    const context={variant,phase,call_index:index,remaining_model_calls:runtime.protocol.max_model_calls-index,...(index===runtime.protocol.max_model_calls-1?{final_decision:'This is the final decision call. Complete the requested recommendation using the observed evidence; new acquisitions cannot be reviewed by another decision.'}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),...(partial?{other_acquisitions_pending:true}:{})};
-    let decision,entry;
+    const context={variant,phase,call_index:index,remaining_model_calls:runtime.protocol.max_model_calls-index,...(batchSlice?{batch_scoring_step:`${batchSlice.batchIndex+1}/${batchSlice.totalBatches}`}:{}),...(verifyMode?{verification_step:true}:{}),...(index===runtime.protocol.max_model_calls-1?{final_decision:'This is the final decision call. Complete the requested recommendation using the observed evidence; new acquisitions cannot be reviewed by another decision.'}:{}),...(formatFeedback?{previous_output_error:formatFeedback}:{}),...(partial?{other_acquisitions_pending:true}:{})};
+    let decision,entry,shortlistMeta=null;
     if(decide){entry={origin:'scripted_fixture',input:observation,context};modelCalls.push(entry);decision=await decide(clone(observation),context);entry.parsed_output=clone(decision);}
     else {
       check(typeof modelCall==='function','model_transport_required');
       const extra=phase?` Fixed-workflow ablation: execute the ${phase} phase; responses and history lookups may accompany it. Use edits:[] if no state changes are needed; acquire in the acquisition phase.`:partial?' Other acquisitions are still pending. Recommend useful known content or wait for the remaining evidence.':'';
       try{
         const constraints=observation.environment.recommendation_constraints;
-        const guidance=!phase&&constraints.mode==='acquire'&&constraints.state_update_enabled?feedRequirementGuidance:'';
-        decision=await requestDecision(observation,context,extra+guidance);
-      }catch(e){if(!e.recoverableModelFormat||phase)throw e;return {model_format_error:e.message,new_actions:0,execution_results:[]};}
+        const guidance=!phase&&constraints.mode==='acquire'&&constraints.state_update_enabled&&!runtime.protocol.suppress_open_feed_guidance?feedRequirementGuidance:'';
+        const availableCount=observation.environment.candidate_pool.length,toolsLeft=observation.environment.budget?.remaining_tool_calls??0;
+        const floor=!phase&&constraints.min_slate?(availableCount<constraints.min_slate&&toolsLeft===0?` Only ${availableCount} candidates are available and no tool calls remain. Recommend every available candidate.`:` Deliver at least ${constraints.min_slate} items and no more than top_k. A shorter recommend is not accepted. Ending the task before that ranking is not accepted; choose the closest candidates already in the pool.`):'';
+        ({decision,shortlistMeta}=await requestDecision(observation,context,extra+guidance+floor,verifyMode,batchSlice));
+      }catch(e){
+        if(!e.recoverableModelFormat||phase)throw e;
+        if(verifyMode){shortlistVerified=true;formatFeedback=null;return {call_index:executionIndex,new_actions:0,execution_results:[]};}
+        return {model_format_error:e.message,new_actions:0,execution_results:[]};
+      }
     }
-    const normalized=normalizeDecision(decision,observation.environment.candidate_pool);normalizations.push(...normalized.repairs.map(r=>({...r,call_index:executionIndex})));
+    if(batchSlice){
+      const actions=Array.isArray(decision?.actions)?decision.actions:[];
+      const rec=actions.find(a=>a?.kind==='recommend'&&(Array.isArray(a?.arguments?.candidate_scores)||Array.isArray(a?.arguments?.ordered_candidate_indices)));
+      const reqSet=new Set(batchSlice.indices);
+      let parsed=[];
+      if(Array.isArray(rec?.arguments?.candidate_scores)){
+        parsed=rec.arguments.candidate_scores.map(e=>Array.isArray(e)?{idx:e[0],score:Number(e.length>=3?e[e.length-1]:e[1])}:{idx:e?.candidate_index,score:Number(e?.score)});
+      }else if(Array.isArray(rec?.arguments?.ordered_candidate_indices)){
+        const ord=rec.arguments.ordered_candidate_indices,m=ord.length;
+        parsed=ord.map((idx,rank)=>({idx,score:Math.round(95-(80*rank)/Math.max(1,m-1))}));
+      }
+      const seen=new Set(parsed.map(x=>x.idx));
+      const ok=parsed.length===reqSet.size&&seen.size===reqSet.size&&parsed.every(x=>Number.isInteger(x.idx)&&reqSet.has(x.idx)&&Number.isFinite(x.score));
+      if(!ok){
+        formatFeedback={error:'incomplete_batch_scores',call_index:executionIndex,expected_indices:batchSlice.indices,received_count:parsed.length,message:'Return candidate_scores containing every listed batch candidate_index exactly once with finite numeric scores.'};
+        return {model_format_error:'incomplete_batch_scores',new_actions:0,execution_results:[]};
+      }
+      for(const x of parsed)batchScores.set(x.idx,x.score);
+      batchCursor++;
+      if(batchCursor===batchChunks.length){
+        const allPool=observation.environment.candidate_pool,calScore=new Map(),batchSorted=[];
+        for(const chunk of batchChunks){
+          const vals=chunk.map(idx=>batchScores.get(idx));
+          const mean=vals.reduce((a,b)=>a+b,0)/vals.length;
+          const std=Math.sqrt(vals.reduce((a,v)=>a+(v-mean)*(v-mean),0)/vals.length)||1;
+          for(const idx of chunk){const raw=batchScores.get(idx);calScore.set(idx,0.5*((raw-50)/25)+0.5*((raw-mean)/Math.max(std,5.0)));}
+          batchSorted.push([...chunk].sort((a,b)=>(batchScores.get(b)-batchScores.get(a))||(a-b)));
+        }
+        const byIdx=new Map(allPool.map(c=>[c.candidate_index,c])),shortlistSet=new Set(),perBatchQuota=Math.max(1,Math.floor(20/batchChunks.length));
+        for(let r=0;r<perBatchQuota;r++)for(const sc of batchSorted)if(sc[r]!==undefined&&shortlistSet.size<20)shortlistSet.add(sc[r]);
+        const restByCal=[...allPool].sort((a,b)=>(calScore.get(b.candidate_index)-calScore.get(a.candidate_index))||(a.candidate_index-b.candidate_index));
+        for(const c of restByCal){if(shortlistSet.size>=20)break;shortlistSet.add(c.candidate_index);}
+        const top20=[...shortlistSet].sort((a,b)=>(calScore.get(b)-calScore.get(a))||(a-b)).map(idx=>byIdx.get(idx));
+        const tail=restByCal.filter(c=>!shortlistSet.has(c.candidate_index));
+        initialRanking=[...top20,...tail].map(c=>c.id);
+        const synthDecision={decision_id:observation.decision_id,actions:[{action_id:`batch_merged_${executionIndex}`,kind:'recommend',arguments:{ordered_item_ids:initialRanking,delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]};
+        const review={requirements:currentRequirements(observation),evidence:new Set(acquiredEvidence(observation))};
+        actionInputs.set(synthDecision.actions[0].action_id,review);
+        runtime.validateDecision(synthDecision);
+        const step=await runtime.execute(synthDecision,{phase});
+        step.call_index=executionIndex;step.normalizations=[{field:'candidate_scores',operation:'bounded_batch_merged'}];
+        return step;
+      }
+      return {call_index:executionIndex,new_actions:1,execution_results:[{kind:'batch_score',status:'success',batch:batchCursor}]};
+    }
+    if(verifyMode&&shortlistMeta){
+      const reqSet=new Set(shortlistMeta.shortlistIndices);
+      const recs=(Array.isArray(decision?.actions)?decision.actions:[]).filter(a=>a?.kind==='recommend');
+      const args=recs.length===1?recs[0].arguments:null;
+      const idx=args?.ordered_item_ids==null?args?.ordered_candidate_indices:null;
+      if(!Array.isArray(idx)||idx.length!==reqSet.size||new Set(idx).size!==reqSet.size||!idx.every(v=>Number.isInteger(v)&&reqSet.has(v))){
+        shortlistVerified=true;
+        return {call_index:executionIndex,new_actions:0,execution_results:[]};
+      }
+    }
+    const normalized=normalizeDecision(decision,observation.environment.candidate_pool,shortlistMeta||{});normalizations.push(...normalized.repairs.map(r=>({...r,call_index:executionIndex})));
     const registered=[],review={requirements:currentRequirements(observation),evidence:new Set(acquiredEvidence(observation))};
     for(const action of Array.isArray(normalized.decision?.actions)?normalized.decision.actions:[])if(['recommend','idle'].includes(action?.kind)&&!actionInputs.has(action.action_id)){
       actionInputs.set(action.action_id,review);registered.push(action.action_id);
     }
     let step;
     try{runtime.validateDecision(normalized.decision);step=await runtime.execute(normalized.decision,{phase,waitForAcquisitions:observation.environment.pending_acquisitions.length>0});}catch(e){
-      if(!['action_id_reuse_with_different_payload','action_id_already_in_progress','unsupported_content_types','unsupported_source_or_mode','source_ids_required','invalid_acquire_limit','tool_budget_exhausted','state_evidence_missing','invalid_decision','invalid_actions','invalid_dependency','dependency_cycle','invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_many_recommendations','invalid_delivery'].includes(e.message))throw e;
+      if(!['action_id_reuse_with_different_payload','action_id_already_in_progress','unsupported_content_types','unsupported_source_or_mode','source_ids_required','invalid_acquire_limit','tool_budget_exhausted','state_evidence_missing','invalid_decision','invalid_actions','invalid_dependency','dependency_cycle','invalid_candidate_indices','invalid_ranking','unacquired_recommendation','incomplete_ranking','too_few_recommendations','too_many_recommendations','invalid_delivery','slate_required'].includes(e.message))throw e;
       for(const id of registered)actionInputs.delete(id);
       const call=modelCalls.findLast(x=>x.context?.call_index===executionIndex);if(call){call.error=e.message;call.error_details=e.details;}
+      if(verifyMode){shortlistVerified=true;formatFeedback=null;return {call_index:executionIndex,new_actions:0,execution_results:[]};}
       formatFeedback={error:e.message,call_index:executionIndex,...(e.details?{error_details:e.details}:{}),message:'No actions from this response were executed. Correct the reported issue and regenerate the decision with new action IDs.'};
       return {model_format_error:e.message,new_actions:0,execution_results:[]};
     }
@@ -467,20 +653,44 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
     if(decide&&formatFeedback===feedback)formatFeedback=null;
     if(step.execution_results.some(r=>r.status==='failed')&&!step.execution_results.some(r=>r.status==='success')&&!step.execution_results.every(recoverableRankingFailure))throw new Error('action_execution_failed');
     if(phase)check(step.execution_results.some(r=>r.kind===phase&&r.status==='success'),'fixed_workflow_required_action_failed');
+    if(verifyMode&&step.execution_results.some(r=>r.kind==='recommend'&&r.status==='success'))shortlistVerified=true;
     return step;
   }
   try {
     for(let i=0;callsIssued<runtime.protocol.max_model_calls;i++){
       if(phases&&i>=phases.length)break;
-      const beforeAcquired=runtime.result.acquired_items,beforeHistory=runtime.snapshot().dialogue.length+runtime.snapshot().behavior_events.length;
+      const preSnap=runtime.snapshot();
+      const beforeAcquired=runtime.result.acquired_items,beforeHistory=preSnap.dialogue.length+preSnap.behavior_events.length;
       partialAttempted=false;partialTask=null;
-      const step=await perform(phases?.[i]);
+      const stateDone=preSnap.environment.tool_results.some(r=>r?.kind==='update_state'&&r?.status==='success')||preSnap.behavior_events.length===0;
+      const poolN=preSnap.environment.candidate_pool.length;
+      const isLongHistPre=Array.isArray(preSnap.behavior_events)&&preSnap.behavior_events.length>20&&JSON.stringify(preSnap.behavior_events).length>60000;
+      if(!decide&&stateDone&&!batchChunks&&!isLongHistPre&&poolN>=26&&preSnap.environment.recommendation_constraints.mode==='fixed_candidates'&&preSnap.environment.recommendation_constraints.require_full_ranking){
+        const nB=Math.min(12,Math.max(2,Math.round(poolN/25))),bSize=Math.ceil(poolN/nB);
+        if(runtime.protocol.max_model_calls-callsIssued>=nB+2){
+          batchChunks=[];
+          for(let startIdx=1;startIdx<=poolN;startIdx+=bSize){
+            const indices=[];for(let k=startIdx;k<Math.min(poolN+1,startIdx+bSize);k++)indices.push(k);
+            batchChunks.push(indices);
+          }
+        }
+      }
+      const batchSlice=(batchChunks&&batchCursor<batchChunks.length)?{batchIndex:batchCursor,totalBatches:batchChunks.length,indices:batchChunks[batchCursor]}:null;
+      const verifyMode=!decide&&!batchSlice&&Array.isArray(initialRanking)&&!shortlistVerified&&callsIssued+1<runtime.protocol.max_model_calls;
+      const step=await perform(phases?.[i],false,verifyMode,batchSlice);
       if(partialTask)await partialTask;
       if(step.model_format_error||formatFeedback)continue;
+      if(batchSlice&&batchCursor<batchChunks.length)continue;
       const result=runtime.result,snapshot=runtime.snapshot(),afterHistory=snapshot.dialogue.length+snapshot.behavior_events.length;
       // Known-item enrichment adds evidence without increasing the acquired-ID count.
       const unseenEvidence=acquiredEvidence(snapshot).some(id=>!recommendation?.evidence.has(id));
       const review=reviewedOutput(result,snapshot);
+      const hasWarmHistory=snapshot.behavior_events.length>0||snapshot.dialogue.length>0;
+      const canVerify=!decide&&!shortlistVerified&&snapshot.environment.recommendation_constraints.mode==='fixed_candidates'&&snapshot.environment.recommendation_constraints.require_full_ranking&&snapshot.environment.candidate_pool.length>=26&&hasWarmHistory&&callsIssued+1<runtime.protocol.max_model_calls;
+      if(review.slate&&!unseenEvidence&&result.acquired_items===beforeAcquired&&afterHistory===beforeHistory&&!step.execution_results.some(recoverableRankingFailure)&&canVerify){
+        if(!initialRanking)initialRanking=[...result.ordered_item_ids];
+        continue;
+      }
       if(review.stop||(review.slate&&!unseenEvidence&&result.acquired_items===beforeAcquired&&afterHistory===beforeHistory&&!step.execution_results.some(recoverableRankingFailure)))break;
       if(!step.new_actions){error='no_progress';break;}
     }
@@ -494,5 +704,5 @@ export async function runEpisode(input,{experiment,variant='full',decide,acquire
   if(!error&&['action_id_reuse_with_different_payload','action_id_already_in_progress'].includes(formatFeedback?.error))error=formatFeedback.error;
   const continuationError=error&&result.ordered_item_ids.length?error:null;if(continuationError)error=null;
   if(!error&&!result.ordered_item_ids.length&&!result.ended)error='model_call_budget_exhausted_without_submission';
-  return {runtime_version:VERSION,runtime_source_sha256:SOURCE_SHA256,variant,decision_id:input.observation.decision_id,status:error?'failed':result.ordered_item_ids.length?'submitted':'idle',error,continuation_error:continuationError,...result,normalizations,model_calls:modelCalls,model_request_count:decide?0:modelCalls.filter(x=>x.attempt_id).length,origin:decide?'synthetic_scripted_contract_test':'llm',input_sha256:digest(input),duration_ms:Date.now()-start};
+  return {runtime_version:VERSION,runtime_source_sha256:SOURCE_SHA256,variant,decision_id:input.observation.decision_id,status:error?'failed':result.ordered_item_ids.length?'submitted':'idle',error,continuation_error:continuationError,...result,initial_ordered_item_ids:initialRanking||null,normalizations,model_calls:modelCalls,model_request_count:decide?0:modelCalls.filter(x=>x.attempt_id).length,origin:decide?'synthetic_scripted_contract_test':'llm',input_sha256:digest(input),duration_ms:Date.now()-start};
 }

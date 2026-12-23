@@ -55,6 +55,10 @@ def rank_mind(sample, model):
             raise ValueError("invalid MIND click history")
         history.append(card(event["item"]))
     cards = [card(item) for item in observation["environment"]["candidate_pool"]]
+    return run_fixed_pool(user, history, cards, model, decision)
+
+
+def run_fixed_pool(user, history, cards, model, decision_id):
     items = {item["item_id"]: {"candidate_index": index, **item} for index, item in enumerate(cards, 1)}
     if not cards or len(items) != len(cards):
         raise ValueError("empty or duplicate MIND candidate pool")
@@ -98,7 +102,7 @@ def rank_mind(sample, model):
     ranking = [candidates[index - 1] for index in indices[:count]]
     return {
         "status": "submitted",
-        "decision_id": decision,
+        "decision_id": decision_id,
         "ordered_item_ids": ranking,
         "candidates": count,
         "trailing_repeats_removed": len(indices) - count,

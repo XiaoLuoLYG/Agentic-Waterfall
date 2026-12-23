@@ -13,7 +13,7 @@ FIELDS = {'instruction', 'title', 'description', 'asin', 'reviewText', 'neg_samp
           'neg_sample_descript', 'answer', 'ranked_list_str', 'pure_ranked_list'}
 
 
-def prepare_task(history, candidates, contrast, instruction=''):
+def prepare_task(history, candidates, contrast=None, instruction=''):
     if not isinstance(instruction, str) or not isinstance(history, list) or len(history) < 2 or not isinstance(candidates, list) or not candidates:
         raise ValueError('instruction, two history items and candidates are required')
     def project(item, keys):
@@ -22,7 +22,7 @@ def prepare_task(history, candidates, contrast, instruction=''):
         return {k:item[k] for k in keys}
     histories = [project(item, ('id','title','description','review')) for item in history]
     items = [project(item, ('id','title','description')) for item in candidates]
-    contrast = project(contrast, ('id','title','description'))
+    contrast = project(contrast or {'id':'neutral:empty','title':'','description':''}, ('id','title','description'))
     ids = [x['id'] for x in items]
     if any(not item for item in ids) or len(set(ids)) != len(ids) or contrast['id'] in set(ids + [x['id'] for x in histories]):
         raise ValueError('candidate IDs must be unique and contrast must be independent')

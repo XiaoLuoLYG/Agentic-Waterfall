@@ -1,7 +1,8 @@
 import {check,exact,hash,id,comparisonAssignment,collectionProfile} from './core.mjs';
 import {createHash} from 'node:crypto';
-import {researchPublicInput} from './research-input.mjs';
-import {RESEARCH_METHODS as METHODS,validResearchMethods,sameResearchMethods} from './research-methods.mjs';
+import {researchPublicInput,visibleAgentHistories} from './research-input.mjs';
+import {RESEARCH_METHODS as METHODS,validResearchMethods,sameResearchMethods,validResearchCandidateIds} from './research-methods.mjs';
+import {attachCovers} from './cover-image.mjs';
 
 const itemFields=['id','title','summary','source','modality','url','image_url','duration','published_at','content_hash'];
 const publicItem=item=>Object.fromEntries(itemFields.filter(key=>item[key]!==undefined).map(key=>[key,item[key]]));
@@ -19,6 +20,12 @@ export function publicStudy(store,study){
   items:study.items.map(question=>({id:question.id,item:question.item,answered:byQuestion.has(question.id)})),
   pairs:study.pairs.map(pair=>({id:pair.id,A:pair.A,B:pair.B,unavailable:pair.unavailable,same_content:pair.same_content,answered:byQuestion.has(pair.id)})),
   method_count:(study.method_ids||METHODS).length,incomplete_methods:(study.method_ids||METHODS).filter(id=>!methodResults(study).some(method=>method.method_id===id&&method.status==='submitted'&&method.slate?.length===5)).length,completed:saved.length,total:study.mode==='rating'?study.items.length:study.pairs.length};
+}
+async function visibleStudy(store,study){
+ const view=publicStudy(store,study);if(!view)return view;
+ const items=await Promise.all((view.items||[]).map(async question=>question?.item?{...question,item:(await attachCovers([question.item]))[0]}:question));
+ const pairs=await Promise.all((view.pairs||[]).map(async pair=>({...pair,A:await attachCovers(pair.A||[]),B:await attachCovers(pair.B||[])})));
+ return {...view,items,pairs};
 }
 
 export function assertResearchExportable(store,sessionId){
@@ -55,7 +62,21 @@ function questions(result,mode){
 }
 
 const methodResults=study=>legacy(study)?Object.entries(study.results||{}).map(([method_id,result])=>({...result,method_id,status:result.status||(result.error?'failed':'submitted')})):study.summary?.methods||study.result?.methods||[];
+const runKey=study=>study?.reused_run_id||study?.summary?.run_id||study?.artifact_ref?.sha256||study?.id||null;
 const sealed=(store,study)=>{const view=publicStudy(store,study);return view.stopped||view.completed===view.total;};
+export const groupSealed=(store,study)=>{
+ if(legacy(study))return sealed(store,study);
+ const key=runKey(study);
+ return store.rows.filter(row=>row.kind==='research_study'&&row.session_id===study.session_id&&runKey(row)===key).every(row=>sealed(store,row));
+};
+const runRevealed=(store,sessionId,key)=>!!key&&store.rows.some(row=>row.kind==='research_reveal'&&row.session_id===sessionId&&row.run_key===key);
+export async function markRevealedStudies(store,studies){
+ for(const study of studies||[]){
+  if(!study||study.kind!=='research_study')continue;
+  const key=runKey(study);
+  if(key&&!runRevealed(store,study.session_id,key))await store.recordOnce('research_reveal',study.session_id,`research-reveal:${key}`,{track:'evaluation',study_id:study.id,run_key:key,annotation_policy:'evaluation_only'});
+ }
+}
 function researchOrigin(store,study){
  const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===study.preparation_id),origins=[store.session(study.session_id).record_kind,study.record_kind,study.summary?.data_origin,study.result?.data_origin,study.input_snapshot?.qa_environment?.data_origin,study.result?.input_snapshot?.qa_environment?.data_origin,prep?.snapshot?.qa_environment?.data_origin];
  if(origins.some(value=>['test','test_only'].includes(value)))return 'test_only';
@@ -63,7 +84,7 @@ function researchOrigin(store,study){
  return origins.includes('human')?'human':'unknown';
 }
 export function researchDisposition(store,study){
- const data_origin=researchOrigin(store,study),record=store.rows.findLast(row=>row.kind==='research_curation'&&row.study_id===study.id),human=data_origin==='human',disposition=human?record?.disposition||'pending':'exclude',can_keep=human&&sealed(store,study);
+ const data_origin=researchOrigin(store,study),record=store.rows.findLast(row=>row.kind==='research_curation'&&row.study_id===study.id),human=data_origin==='human',disposition=human?record?.disposition||'pending':'exclude',can_keep=human&&groupSealed(store,study);
  return {disposition,data_origin,can_keep,release_eligible:can_keep&&disposition==='keep',updated_at:record?.available_at||null};
 }
 export function researchReleaseRows(store,sessionId){
@@ -116,31 +137,41 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   const frozen={...raw,unavailable_sources,state:{version:1,...public_input.provided_profile,memory:'',context:''},candidate_pool:[],previous_slate_ids:[],available_sources:sources,original_source_catalog:raw.available_sources||[]};delete frozen.hash;frozen.hash=hash(frozen);
   return {snapshot:frozen,history,public_input,sources,unavailable_sources,collection_profile_id:persona.profile_id,collection_subset:persona.subset,fingerprint:hash({...(persona.profile_id?{collection_profile_id:persona.profile_id}:{}),public_input,settings:user.settings,sources,backend:{methods:info?.methods,model:info?.model,catalog_sha256:info?.catalog_sha256,source_sha256:info?.source_sha256}})};
  };
- const payload=prep=>({job_id:prep.id,user_id:user.id,session_id:session.session_id,mode:prep.mode,context_hash:prep.context_hash,method_ids:prep.methods,snapshot:prep.snapshot,history:prep.history,data_origin:prep.snapshot.qa_environment?.data_origin==='test_only'?'test_only':session.record_kind==='human'?'human':'synthetic'});
- const finish=async(prep,job)=>{
-  check(job?.job_id===prep.id&&job.user_id===user.id&&job.session_id===session.session_id,'计算任务身份不匹配',502);
+ const payload=prep=>({job_id:prep.id,user_id:user.id,session_id:session.session_id,mode:prep.mode,context_hash:prep.context_hash,method_ids:prep.methods,snapshot:prep.snapshot,history:prep.history,data_origin:prep.snapshot.qa_environment?.data_origin==='test_only'?'test_only':session.record_kind==='human'?'human':'synthetic',...(prep.candidate_ids?{frozen_candidates:{candidate_ids:prep.candidate_ids,candidate_set_sha256:prep.candidate_set_sha256}}:{})});
+ const markRevealed=async study=>markRevealedStudies(store,[study]);
+ const finish=async(prep,job,jobId=prep.id)=>{
+  check(job?.job_id===jobId&&job.user_id===user.id&&job.session_id===session.session_id,'计算任务身份不匹配',502);
   check(['queued','running','succeeded','failed','interrupted'].includes(job.status),'计算任务状态无效',502);
   if(['failed','interrupted'].includes(job.status)){await store.recordOnce('research_job_status',session.session_id,`research-job-status:${prep.id}:${job.status}`,{track:'evaluation',preparation_id:prep.id,status:job.status,error:job.error});return {pending:{id:prep.id,status:job.status,error:job.error}};}
   if(job.status!=='succeeded')return {pending:{id:prep.id,status:job.status}};
-  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing)return {study:publicStudy(store,existing)};
+  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing)return {study:await visibleStudy(store,existing)};
   const summary=job.summary;check(summary&&Array.isArray(summary.methods)&&sameResearchMethods(summary.methods.map(method=>method.method_id),prep.methods||METHODS)&&summary.methods.every(method=>METHODS.includes(method.method_id)&&Array.isArray(method.slate)&&['submitted','failed','not_applicable'].includes(method.status)),'参评系统交付无效',502);
   check(archive?.put&&archive?.get,'私有原始归档尚未配置',503);
-  const data=await bytes(await backend.artifact(prep.id));verifyGzip(data,job.artifact);
-  const key=`research/${user.id}/${prep.id}.json.gz`,artifact_ref={...job.artifact,key,job_id:prep.id};
-  try{await archive.put(key,data,{httpMetadata:{contentType:'application/gzip'},customMetadata:{sha256:job.artifact.sha256,user_id:user.id,session_id:session.session_id,job_id:prep.id,context_hash:prep.context_hash}});}catch{check(false,'原始记录归档失败，尚未创建评测，请稍后重试',503);}
+  const existingCompanion=jobId!==prep.id?store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===jobId&&row.artifact_ref):null;
+  let artifact_ref=existingCompanion?structuredClone(existingCompanion.artifact_ref):null;
+  if(!artifact_ref){
+   const data=await bytes(await backend.artifact(jobId));verifyGzip(data,job.artifact);
+   const key=`research/${user.id}/${jobId}.json.gz`;artifact_ref={...job.artifact,key,job_id:jobId};
+   try{await archive.put(key,data,{httpMetadata:{contentType:'application/gzip'},customMetadata:{sha256:job.artifact.sha256,user_id:user.id,session_id:session.session_id,job_id:jobId,context_hash:prep.context_hash}});}catch{check(false,'原始记录归档失败，尚未创建评测，请稍后重试',503);}
+  }
   const cleanSummary={run_id:summary.run_id,artifact_version:summary.artifact_version,data_origin:payload(prep).data_origin,methods:smallMethods(summary.methods),environment:{...summary.environment,collection_subset:prep.collection_subset||'general',reference_trajectory:'shared_prefix'},costs:summary.costs};
-  const record={track:'evaluation',mode:prep.mode,preparation_id:prep.id,collection_profile_id:prep.collection_profile_id||null,collection_subset:prep.collection_subset||'general',protocol:'awf-evaluation/4.0',method_ids:[...prep.methods],annotation_policy:'evaluation_only',context_hash:prep.context_hash,public_input:prep.public_input,summary:cleanSummary,artifact_ref,...questions(cleanSummary,prep.mode)};
+  const record={track:'evaluation',mode:prep.mode,preparation_id:prep.id,...(jobId!==prep.id?{reused_from_preparation_id:jobId,reused_run_id:cleanSummary.run_id||null}:{}),collection_profile_id:prep.collection_profile_id||null,collection_subset:prep.collection_subset||'general',protocol:'awf-evaluation/4.0',method_ids:[...prep.methods],annotation_policy:'evaluation_only',context_hash:prep.context_hash,public_input:prep.public_input,summary:cleanSummary,artifact_ref,...questions(cleanSummary,prep.mode)};
   check(Buffer.byteLength(JSON.stringify(record))<900000,'评测摘要过大',502);
-  const study=await store.recordOnce('research_study',session.session_id,`research-study:${prep.id}`,record);return {study:publicStudy(store,study)};
+  const study=await store.recordOnce('research_study',session.session_id,`research-study:${prep.id}`,record);return {study:await visibleStudy(store,study)};
  };
  if(req.method==='GET'&&path==='/api/research/data'){
-  const studies=store.rows.filter(row=>(row.kind==='research_study'||legacy(row))&&store.session(row.session_id).user_id===user.id).map(study=>{
-   const view=publicStudy(store,study),isSealed=sealed(store,study);
-   return {id:study.id,session_id:study.session_id,mode:legacy(study)?'blind':study.mode,legacy:legacy(study),can_stop:!isSealed,created_at:study.available_at,completed:view.completed,total:view.total,stopped:view.stopped,sealed:isSealed,curation:researchDisposition(store,study),input:ownInput(study,user),answers:legacy(study)?answers(store,study).map(row=>Object.fromEntries(['id','comparison_id','choice','origin','simulated','event_time','available_at'].filter(key=>row[key]!==undefined).map(key=>[key,row[key]]))):answers(store,study),...(isSealed?{methods:smallMethods(methodResults(study))}:{})};
-  });send(200,{storage:{kind:storage,private_archive:!!archive,label_storage:storage==='sqlite+files'?'sqlite':'d1',export_scope:'current_session',export_note:'整体下载仅包含当前会话；历史组可单独查看和下载。'},studies,export_url:`/api/export?sessionId=${encodeURIComponent(session.session_id)}&format=json`});return true;
+  const owned=store.rows.filter(row=>(row.kind==='research_study'||legacy(row))&&store.session(row.session_id).user_id===user.id);
+  const studies=[];
+  for(const study of owned){
+   const view=publicStudy(store,study),isSealed=groupSealed(store,study);
+   if(isSealed)await markRevealed(study);
+   studies.push({id:study.id,session_id:study.session_id,mode:legacy(study)?'blind':study.mode,legacy:legacy(study),can_stop:!sealed(store,study),created_at:study.available_at,completed:view.completed,total:view.total,stopped:view.stopped,sealed:isSealed,curation:researchDisposition(store,study),input:ownInput(study,user),answers:legacy(study)?answers(store,study).map(row=>Object.fromEntries(['id','comparison_id','choice','origin','simulated','event_time','available_at'].filter(key=>row[key]!==undefined).map(key=>[key,row[key]]))):answers(store,study),...(isSealed?{methods:smallMethods(methodResults(study))}:{})});
+  }
+  send(200,{storage:{kind:storage,private_archive:!!archive,label_storage:storage==='sqlite+files'?'sqlite':'d1',export_scope:'current_session',export_note:'整体下载仅包含当前会话；历史组可单独查看和下载。'},studies,export_url:`/api/export?sessionId=${encodeURIComponent(session.session_id)}&format=json`});return true;
  }
  if(req.method==='GET'&&['/api/research/details','/api/research/artifact'].includes(path)){
-  const study=ownedStudy(url.searchParams.get('studyId'));check(sealed(store,study),'请先完成或结束本组评测',409);
+  const study=ownedStudy(url.searchParams.get('studyId'));check(groupSealed(store,study),'请先完成或结束本组评测',409);
+  await markRevealed(study);
   if(path.endsWith('/details')){
    const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===study.preparation_id),view=publicStudy(store,study),methods=smallMethods(methodResults(study));
    const input=prep?.snapshot||study.input_snapshot||study.result?.input_snapshot||null,history=prep?.history||input?.behavior||[];
@@ -166,18 +197,41 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
  }
  if(req.method==='GET'&&path==='/api/research/current'){
   const mode=url.searchParams.get('mode');check(!mode||['rating','blind'].includes(mode),'评测类型无效');
-  const pending=store.rows.findLast(row=>row.kind==='research_job'&&row.session_id===session.session_id&&(!mode||row.mode===mode));
-  const completed=pending&&store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===pending.preparation_id);
-  if(completed){send(200,{study:publicStudy(store,completed),full_comparison_available:!!backend&&!!archive});return true;}
-  if(pending){const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===pending.preparation_id);check(backend&&prep,'参评系统后端尚未配置',503);let job;try{job=await backend.poll(prep.id);}catch(error){if(error.status===404)job=await backend.start(payload(prep));else check(false,'参评系统计算后端暂不可用，请稍后重新连接',503);}send(200,{...await finish(prep,job),full_comparison_available:!!backend&&!!archive});return true;}
-  const study=store.rows.findLast(row=>row.kind==='research_study'&&row.session_id===session.session_id&&(!mode||row.mode===mode));send(200,{study:publicStudy(store,study),full_comparison_available:!!backend&&!!archive});return true;
+  const studyIdx=store.rows.findLastIndex(row=>row.kind==='research_study'&&row.session_id===session.session_id&&(!mode||row.mode===mode));
+  const pendingIdx=store.rows.findLastIndex(row=>row.kind==='research_job'&&row.session_id===session.session_id&&(!mode||row.mode===mode)&&!store.rows.some(s=>s.kind==='research_study'&&s.preparation_id===row.preparation_id));
+  if(pendingIdx>studyIdx){
+   const pending=store.rows[pendingIdx],prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===pending.preparation_id);
+   check(backend&&prep,'参评系统后端尚未配置',503);
+   const jobId=pending.reused_job_id||prep.id,jobPrep=pending.reused_job_id?store.rows.find(row=>row.kind==='research_preparation'&&row.id===jobId)||prep:prep;
+   let job;try{job=await backend.poll(jobId);}catch(error){if(error.status===404)job=await backend.start(payload(jobPrep));else check(false,'参评系统计算后端暂不可用，请稍后重新连接',503);}
+   send(200,{...await finish(prep,job,jobId),full_comparison_available:!!backend&&!!archive});return true;
+  }
+  const study=studyIdx>=0?store.rows[studyIdx]:null;send(200,{study:await visibleStudy(store,study),full_comparison_available:!!backend&&!!archive});return true;
  }
  if(req.method==='POST'&&path==='/api/research/prepare'){
   exact(input,['sessionId','mode']);check(['rating','blind'].includes(input.mode),'评测类型无效');
   const info=await capabilities(),shared=await context(info),ready=!!info&&!!archive?.put&&!!archive?.get&&shared.sources.length>0;
-  const previous=store.rows.findLast(row=>row.kind==='research_preparation'&&row.session_id===session.session_id&&row.mode===input.mode&&row.fingerprint===shared.fingerprint&&row.backend_ready===ready&&!store.rows.some(job=>job.kind==='research_job'&&job.preparation_id===row.id));
-  const preparation=previous||await store.record('research_preparation',session.session_id,{track:'evaluation',user_id:user.id,mode:input.mode,captured_at:shared.snapshot.captured_at,context_hash:hash(shared.snapshot),backend_ready:ready,methods:info?.methods||[],deferred_methods:info?.methods?METHODS.filter(id=>!info.methods.includes(id)):[],sources:shared.sources,backend_info:info,...shared});
-  const visible=Object.fromEntries(['id','mode','captured_at','context_hash','public_input','methods','deferred_methods','sources','unavailable_sources','backend_ready','collection_subset'].map(key=>[key,preparation[key]]));send(previous?200:201,{preparation:visible});return true;
+  const companionPrep=ready?store.rows.findLast(row=>{
+   if(row.kind!=='research_preparation'||row.session_id!==session.session_id||row.mode===input.mode||row.fingerprint!==shared.fingerprint||!row.backend_ready)return false;
+   if(!sameResearchMethods(row.methods||[],info?.methods||[]))return false;
+   const st=store.rows.find(s=>s.kind==='research_study'&&s.preparation_id===row.id);
+   if(st)return !runRevealed(store,session.session_id,runKey(st));
+   const jb=store.rows.find(j=>j.kind==='research_job'&&j.preparation_id===row.id);
+   return !!jb&&!store.rows.some(st=>st.kind==='research_job_status'&&st.preparation_id===row.id&&['failed','interrupted'].includes(st.status));
+  }):null;
+  const context_hash=companionPrep?companionPrep.context_hash:hash(shared.snapshot);
+  let preview=companionPrep?.candidate_ids?{candidate_ids:companionPrep.candidate_ids,candidate_set_sha256:companionPrep.candidate_set_sha256,basis:companionPrep.candidate_basis}:null;
+  if(!preview&&ready&&typeof backend?.previewCandidates==='function'){
+   let raw;try{raw=await backend.previewCandidates({user_id:user.id,context_hash,public_input:shared.public_input});}catch{check(false,'候选依据暂时无法生成，请稍后重试',503);}
+   check(raw&&validResearchCandidateIds(raw.candidate_ids)&&/^[a-f0-9]{64}$/i.test(raw.candidate_set_sha256)&&raw.basis?.candidate_set_sha256===raw.candidate_set_sha256&&!JSON.stringify(raw.basis).includes('"candidate_ids"'),'候选依据无效',502);
+   preview=raw;
+  }
+  const previous=store.rows.findLast(row=>row.kind==='research_preparation'&&row.session_id===session.session_id&&row.mode===input.mode&&row.fingerprint===shared.fingerprint&&row.backend_ready===ready&&(preview?row.candidate_set_sha256===preview.candidate_set_sha256:!row.candidate_set_sha256)&&!store.rows.some(item=>(item.kind==='research_job'||item.kind==='research_study')&&item.preparation_id===row.id));
+  const prepData=companionPrep?{...shared,snapshot:companionPrep.snapshot,history:companionPrep.history,public_input:companionPrep.public_input,captured_at:companionPrep.captured_at}:{...shared,captured_at:shared.snapshot.captured_at};
+  const preparation=previous||await store.record('research_preparation',session.session_id,{track:'evaluation',user_id:user.id,mode:input.mode,context_hash,backend_ready:ready,methods:info?.methods||[],deferred_methods:info?.methods?METHODS.filter(id=>!info.methods.includes(id)):[],sources:shared.sources,backend_info:info,...prepData,...(preview?{candidate_ids:preview.candidate_ids,candidate_set_sha256:preview.candidate_set_sha256,candidate_basis:preview.basis}:{})});
+  const visible=Object.fromEntries(['id','mode','captured_at','context_hash','public_input','methods','deferred_methods','sources','unavailable_sources','backend_ready','collection_subset','candidate_basis'].map(key=>[key,preparation[key]]));
+  visible.agent_histories=visibleAgentHistories(preparation.public_input,{behaviorIds:(preparation.snapshot?.behavior||[]).map(row=>row.id),sessionId:session.session_id,capturedAt:preparation.captured_at,methods:preparation.methods});
+  send(previous?200:201,{preparation:visible});return true;
  }
  if(req.method==='POST'&&path==='/api/research/curate'){
   exact(input,['sessionId','studyId','disposition']);check(['keep','exclude','pending'].includes(input.disposition),'数据保留状态无效');
@@ -188,16 +242,52 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
  }
  if(req.method==='POST'&&path==='/api/research/stop'){
   exact(input,['sessionId','studyId']);const study=ownedStudy(input.studyId);
-  if(!researchStopped(store,study.id))await store.recordOnce('research_stop',study.session_id,`research-stop:${study.id}`,{track:'evaluation',study_id:study.id,reason:'participant_stop',legacy:legacy(study),missing_answers_preserved:true,annotation_policy:'evaluation_only'});send(201,{study:publicStudy(store,study)});return true;
+  if(!researchStopped(store,study.id))await store.recordOnce('research_stop',study.session_id,`research-stop:${study.id}`,{track:'evaluation',study_id:study.id,reason:'participant_stop',legacy:legacy(study),missing_answers_preserved:true,annotation_policy:'evaluation_only'});send(201,{study:await visibleStudy(store,study)});return true;
  }
  if(req.method==='POST'&&path==='/api/research/start'){
   exact(input,['sessionId','mode','preparationId']);check(typeof input.preparationId==='string','请先查看并确认本组共同输入',400);check(['rating','blind'].includes(input.mode),'评测类型无效');
   const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===input.preparationId&&row.session_id===session.session_id&&row.user_id===user.id&&row.mode===input.mode);check(prep,'共同输入准备记录不存在',404);
-  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing){send(200,{study:publicStudy(store,existing)});return true;}
+  const existing=store.rows.find(row=>row.kind==='research_study'&&row.preparation_id===prep.id);if(existing){send(200,{study:await visibleStudy(store,existing)});return true;}
+  check(config,'请先在模型配置里填写 API key',409);
   check(prep.backend_ready&&backend&&archive?.put,'参评系统计算后端或私有归档暂不可用',503);
   const already=store.rows.find(row=>row.kind==='research_job'&&row.preparation_id===prep.id);
-  if(!already){const info=await capabilities();check(info,'参评系统计算后端暂不可用',503);const current=await context(info);check(current.fingerprint===prep.fingerprint,'共同输入已变化，请重新查看并确认',409);await store.recordOnce('research_job',session.session_id,`research-job:${prep.id}`,{track:'evaluation',mode:prep.mode,preparation_id:prep.id,status:'queued',context_hash:prep.context_hash});}
-  let job;try{job=await backend.start(payload(prep));}catch{check(false,'参评系统任务连接失败，可重新连接同一任务',503);}const response=await finish(prep,job);send(response.study?201:202,response);return true;
+  if(!already){
+   const info=await capabilities();check(info,'参评系统计算后端暂不可用',503);const current=await context(info);check(current.fingerprint===prep.fingerprint,'共同输入已变化，请重新查看并确认',409);
+   // Reuse an unrevealed frozen companion-mode study or in-flight job at the exact same checkpoint & candidate set.
+   const companion=store.rows.findLast(row=>{
+    if(row.kind!=='research_study'||row.session_id!==session.session_id||row.mode===prep.mode||!row.summary||!row.artifact_ref)return false;
+    if(runRevealed(store,session.session_id,runKey(row)))return false;
+    const otherPrep=store.rows.find(p=>p.kind==='research_preparation'&&p.id===row.preparation_id);
+    if(!otherPrep||otherPrep.fingerprint!==prep.fingerprint)return false;
+    if((prep.candidate_set_sha256||null)!==(otherPrep.candidate_set_sha256||null))return false;
+    return sameResearchMethods(row.method_ids||[],prep.methods||METHODS);
+   });
+   if(companion){
+    const cleanSummary=structuredClone(companion.summary);
+    const record={track:'evaluation',mode:prep.mode,preparation_id:prep.id,reused_from_study_id:companion.id,reused_run_id:cleanSummary.run_id||null,collection_profile_id:prep.collection_profile_id||null,collection_subset:prep.collection_subset||'general',protocol:'awf-evaluation/4.0',method_ids:[...prep.methods],annotation_policy:'evaluation_only',context_hash:prep.context_hash,public_input:prep.public_input,summary:cleanSummary,artifact_ref:structuredClone(companion.artifact_ref),...questions(cleanSummary,prep.mode)};
+    check(Buffer.byteLength(JSON.stringify(record))<900000,'评测摘要过大',502);
+    const study=await store.recordOnce('research_study',session.session_id,`research-study:${prep.id}`,record);
+    send(201,{study:await visibleStudy(store,study)});return true;
+   }
+   const companionJob=store.rows.findLast(row=>{
+    if(row.kind!=='research_job'||row.session_id!==session.session_id||row.mode===prep.mode)return false;
+    if(store.rows.some(s=>s.kind==='research_study'&&s.preparation_id===row.preparation_id))return false;
+    if(store.rows.some(s=>s.kind==='research_job_status'&&s.preparation_id===row.preparation_id&&['failed','interrupted'].includes(s.status)))return false;
+    const otherPrep=store.rows.find(p=>p.kind==='research_preparation'&&p.id===row.preparation_id);
+    if(!otherPrep||otherPrep.fingerprint!==prep.fingerprint)return false;
+    if((prep.candidate_set_sha256||null)!==(otherPrep.candidate_set_sha256||null))return false;
+    return sameResearchMethods(otherPrep.methods||METHODS,prep.methods||METHODS);
+   });
+   if(companionJob){
+    const jobId=companionJob.reused_job_id||companionJob.preparation_id;
+    await store.recordOnce('research_job',session.session_id,`research-job:${prep.id}`,{track:'evaluation',mode:prep.mode,preparation_id:prep.id,reused_job_id:jobId,status:'queued',context_hash:prep.context_hash});
+    let job;try{job=await backend.poll(jobId);}catch{check(false,'参评系统任务连接失败，可重新连接同一任务',503);}
+    const response=await finish(prep,job,jobId);send(response.study?201:202,response);return true;
+   }
+   await store.recordOnce('research_job',session.session_id,`research-job:${prep.id}`,{track:'evaluation',mode:prep.mode,preparation_id:prep.id,status:'queued',context_hash:prep.context_hash});
+  }
+  const jobId=already?.reused_job_id||prep.id;
+  let job;try{job=already?.reused_job_id?await backend.poll(jobId):await backend.start(payload(prep));}catch{check(false,'参评系统任务连接失败，可重新连接同一任务',503);}const response=await finish(prep,job,jobId);send(response.study?201:202,response);return true;
  }
  check(req.method==='POST'&&['/api/research/present','/api/research/answer','/api/research/interaction','/api/research/simulate'].includes(path),'地址不存在',404);
  const study=store.rows.find(row=>row.kind==='research_study'&&row.id===input.studyId&&row.session_id===session.session_id);
@@ -256,13 +346,14 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   check(!question.unavailable||input.choice==='insufficient','本题交付不足，不能判断偏好');
   check(!question.same_content||['tie','neither','insufficient'].includes(input.choice),'两组相同时不能选择胜方');
   label={choice:input.choice,label_type:'blind_choice'};
+  check(!runRevealed(store,session.session_id,runKey(study)),'本批列表已揭晓方法身份，不能继续盲选',409);
  }
  try{await store.record('evaluation',session.session_id,{track:'evaluation',study_id:study.id,question_id:question.id,comparison_id,...label,
   origin:session.record_kind==='human'?'human':'synthetic',simulated:session.record_kind!=='human',annotation_source:simulated?'model':'participant',agent_attempt_id:simulationAttempt?.id||null,context_hash:study.context_hash,
   rubric_version:study.mode==='rating'?'interest-0-3/v1':'list-preference/v1',...(study.mode==='rating'?{content_id:question.item.id}:{}),
   evaluated_at:new Date().toISOString(),annotation_policy:'evaluation_only',label_use:'evaluation_only_never_controller_input'});}
  catch(error){if(/unique/i.test(error.message))check(false,'本题已经作答',409);throw error;}
- send(201,{saved:true,study:publicStudy(store,study)});return true;
+ send(201,{saved:true,study:await visibleStudy(store,study)});return true;
 }
 
 export function researchMetrics(rows){
