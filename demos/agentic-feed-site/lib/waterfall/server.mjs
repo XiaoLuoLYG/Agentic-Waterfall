@@ -13,7 +13,7 @@ import { DEFAULT_SOURCE_CONFIG_PATH, loadSourceConfig, sourceCatalog, nextSource
 import { requestBrowserSource, pendingBrowserSources, completeBrowserSource, pendingRelaySources, completeRelaySource } from './browser-source.mjs';
 import { DISCOVERY_MIN_SLATE, executeUnifiedPolicy, mixSourceRuns } from './unified-demo.mjs';
 import { lookupDemoHistory, demoInput } from './unified-input.mjs';
-import {handleResearch,assertResearchExportable,researchExportRows,researchStopped,researchReleaseRows,readResearchArtifact} from './research.mjs';
+import {handleResearch,assertResearchExportable,researchExportRows,researchStopped,researchReleaseRows,readResearchArtifact,markRevealedStudies} from './research.mjs';
 import {researchPublicInput} from './research-input.mjs';
 import {applyModelFile, describeModelFile} from './model-settings.mjs';
 import {ONLINE_METHODS} from './research-methods.mjs';
@@ -222,6 +222,7 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
         const {rows,unfinished}=exportableAccountRows(store),sessions=rows.filter(row=>row.kind==='session');
         const datasets=[];for(const session of sessions)datasets.push(await datasetFor(session.session_id,rows.filter(row=>row.session_id===session.session_id)));
         const dataset=mergeAccountDatasets(datasets,unfinished);
+        await markRevealedStudies(store,rows.filter(row=>row.kind==='research_study'));
         res.setHeader('Content-Disposition',`attachment; filename="waterfall-data-${new Date().toISOString().slice(0,10)}.json.gz"`);
         res.setHeader('X-Unfinished-Studies',String(unfinished));
         return send(res,200,gzipSync(JSON.stringify(dataset)),'application/gzip');
@@ -650,9 +651,11 @@ export function createCloudHandler({ db, config = null, sourceConfig = {}, sampl
           if(release||url.searchParams.get('format')==='dataset'){
             const selected=release?researchReleaseRows(store,sessionId):rows;
             const dataset=await datasetFor(sessionId,selected,release);
+            await markRevealedStudies(store,selected.filter(row=>row.kind==='research_study'));
             res.setHeader('Content-Disposition',`attachment; filename="waterfall-${sessionId.slice(0,8)}-${release?'release':'dataset'}.json.gz"`);
             return send(res,200,gzipSync(JSON.stringify(dataset)),'application/gzip');
           }
+          await markRevealedStudies(store,rows.filter(row=>row.kind==='research_study'));
           const jsonl = url.searchParams.get('format') === 'jsonl'; const ownedIds = new Set(store.rows.filter(r => r.kind === 'session' && r.user_id === user.id).map(r => r.session_id)); res.setHeader('Content-Disposition', `attachment; filename="waterfall-${sessionId.slice(0, 8)}.${jsonl ? 'jsonl' : 'json'}"`);
           return send(res, 200, jsonl ? researchExportRows(rows).map(r => JSON.stringify(r)).join('\n') + '\n' : buildEpisode(researchExportRows(rows), { session: store.session(sessionId), exportedAt: new Date().toISOString(), contextRows: store.rows.filter(r => ownedIds.has(r.session_id)) }), jsonl ? 'application/x-ndjson; charset=utf-8' : 'application/json; charset=utf-8');
         }

@@ -115,6 +115,42 @@ test('prepare reuses frozen candidates & pending job, guards shared reveal anony
   assert.equal(f2.starts, 1);
 });
 
+test('account and session exports obey shared reveal timing and prevent post-export blind reuse', async () => {
+  const {gunzipSync} = await import('node:zlib');
+
+  // A. Rating stopped while shared blind is still active -> account export hides shared methods/slates
+  const f1 = makeEnv();
+  const a1 = await account(f1.env, 'export-shared-lock', 'human');
+  const r1 = await begin(a1, 'rating'); assert.equal(r1.status, 201);
+  const b1 = await begin(a1, 'blind'); assert.equal(b1.status, 201);
+  assert.equal(f1.starts, 1);
+  await a1.api('/api/research/stop', {sessionId: a1.sid, studyId: r1.body.study.id});
+  const accRaw = await a1.raw('/api/export');
+  assert.equal(accRaw.status, 200);
+  const accData = JSON.parse(gunzipSync(Buffer.from(await accRaw.arrayBuffer())).toString('utf8'));
+  assert.equal(accData.tables.studies.length, 0);
+  assert.equal(accData.tables.slates.length, 0);
+  assert.equal(accData.manifest.selection.unfinished_studies, 2);
+
+  // B. Exporting a sealed rating (account export) marks run revealed -> subsequent blind gets a fresh run
+  const f2 = makeEnv();
+  const a2 = await account(f2.env, 'export-account-reveal', 'human');
+  const r2 = await begin(a2, 'rating'); assert.equal(r2.status, 201);
+  await a2.api('/api/research/stop', {sessionId: a2.sid, studyId: r2.body.study.id});
+  const acc2 = await a2.raw('/api/export'); assert.equal(acc2.status, 200);
+  const b2 = await begin(a2, 'blind'); assert.equal(b2.status, 201);
+  assert.equal(f2.starts, 2);
+
+  // C. Session JSON export on a sealed rating also marks run revealed -> subsequent blind gets a fresh run
+  const f3 = makeEnv();
+  const a3 = await account(f3.env, 'export-session-reveal', 'human');
+  const r3 = await begin(a3, 'rating'); assert.equal(r3.status, 201);
+  await a3.api('/api/research/stop', {sessionId: a3.sid, studyId: r3.body.study.id});
+  const ses3 = await a3.api(`/api/export?sessionId=${a3.sid}&format=json`); assert.equal(ses3.status, 200);
+  const b3 = await begin(a3, 'blind'); assert.equal(b3.status, 201);
+  assert.equal(f3.starts, 2);
+});
+
 test('unavailable blind pair from failed method cannot record a preference win or loss', async () => {
   const item = n => ({id: `item-${n}`, title: `Title ${n}`, summary: 'Summary', source: 'zhihu', modality: 'text', url: `https://example.test/i/${n}`});
   const f = makeEnv({

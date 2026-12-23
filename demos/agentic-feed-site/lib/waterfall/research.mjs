@@ -64,12 +64,19 @@ function questions(result,mode){
 const methodResults=study=>legacy(study)?Object.entries(study.results||{}).map(([method_id,result])=>({...result,method_id,status:result.status||(result.error?'failed':'submitted')})):study.summary?.methods||study.result?.methods||[];
 const runKey=study=>study?.reused_run_id||study?.summary?.run_id||study?.artifact_ref?.sha256||study?.id||null;
 const sealed=(store,study)=>{const view=publicStudy(store,study);return view.stopped||view.completed===view.total;};
-const groupSealed=(store,study)=>{
+export const groupSealed=(store,study)=>{
  if(legacy(study))return sealed(store,study);
  const key=runKey(study);
  return store.rows.filter(row=>row.kind==='research_study'&&row.session_id===study.session_id&&runKey(row)===key).every(row=>sealed(store,row));
 };
 const runRevealed=(store,sessionId,key)=>!!key&&store.rows.some(row=>row.kind==='research_reveal'&&row.session_id===sessionId&&row.run_key===key);
+export async function markRevealedStudies(store,studies){
+ for(const study of studies||[]){
+  if(!study||study.kind!=='research_study')continue;
+  const key=runKey(study);
+  if(key&&!runRevealed(store,study.session_id,key))await store.recordOnce('research_reveal',study.session_id,`research-reveal:${key}`,{track:'evaluation',study_id:study.id,run_key:key,annotation_policy:'evaluation_only'});
+ }
+}
 function researchOrigin(store,study){
  const prep=store.rows.find(row=>row.kind==='research_preparation'&&row.id===study.preparation_id),origins=[store.session(study.session_id).record_kind,study.record_kind,study.summary?.data_origin,study.result?.data_origin,study.input_snapshot?.qa_environment?.data_origin,study.result?.input_snapshot?.qa_environment?.data_origin,prep?.snapshot?.qa_environment?.data_origin];
  if(origins.some(value=>['test','test_only'].includes(value)))return 'test_only';
@@ -77,7 +84,7 @@ function researchOrigin(store,study){
  return origins.includes('human')?'human':'unknown';
 }
 export function researchDisposition(store,study){
- const data_origin=researchOrigin(store,study),record=store.rows.findLast(row=>row.kind==='research_curation'&&row.study_id===study.id),human=data_origin==='human',disposition=human?record?.disposition||'pending':'exclude',can_keep=human&&sealed(store,study);
+ const data_origin=researchOrigin(store,study),record=store.rows.findLast(row=>row.kind==='research_curation'&&row.study_id===study.id),human=data_origin==='human',disposition=human?record?.disposition||'pending':'exclude',can_keep=human&&groupSealed(store,study);
  return {disposition,data_origin,can_keep,release_eligible:can_keep&&disposition==='keep',updated_at:record?.available_at||null};
 }
 export function researchReleaseRows(store,sessionId){
@@ -131,7 +138,7 @@ export async function handleResearch({req,url,store,user,send,body,snapshot,conf
   return {snapshot:frozen,history,public_input,sources,unavailable_sources,collection_profile_id:persona.profile_id,collection_subset:persona.subset,fingerprint:hash({...(persona.profile_id?{collection_profile_id:persona.profile_id}:{}),public_input,settings:user.settings,sources,backend:{methods:info?.methods,model:info?.model,catalog_sha256:info?.catalog_sha256,source_sha256:info?.source_sha256}})};
  };
  const payload=prep=>({job_id:prep.id,user_id:user.id,session_id:session.session_id,mode:prep.mode,context_hash:prep.context_hash,method_ids:prep.methods,snapshot:prep.snapshot,history:prep.history,data_origin:prep.snapshot.qa_environment?.data_origin==='test_only'?'test_only':session.record_kind==='human'?'human':'synthetic',...(prep.candidate_ids?{frozen_candidates:{candidate_ids:prep.candidate_ids,candidate_set_sha256:prep.candidate_set_sha256}}:{})});
- const markRevealed=async study=>{const key=runKey(study);if(key&&!runRevealed(store,study.session_id,key))await store.recordOnce('research_reveal',study.session_id,`research-reveal:${key}`,{track:'evaluation',study_id:study.id,run_key:key,annotation_policy:'evaluation_only'});};
+ const markRevealed=async study=>markRevealedStudies(store,[study]);
  const finish=async(prep,job,jobId=prep.id)=>{
   check(job?.job_id===jobId&&job.user_id===user.id&&job.session_id===session.session_id,'计算任务身份不匹配',502);
   check(['queued','running','succeeded','failed','interrupted'].includes(job.status),'计算任务状态无效',502);
