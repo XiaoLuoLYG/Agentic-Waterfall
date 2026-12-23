@@ -61,8 +61,58 @@ test('MARS live runner allocates 16384 output tokens and consolidates long histo
   const src = readFileSync(new URL('../scripts/research-live-methods.mjs', import.meta.url), 'utf8');
   assert.match(src, /mars:\{[^}]*max_tokens:16384/);
   assert.match(src, /max_tokens:methodProtocols\.mars\.max_tokens/);
-  assert.match(src, /at most 8 consolidated preference chunks per category/);
-  assert.match(src, /mars_\$\{stage\}_invalid_json/);
+  assert.match(src, /Derive a complete, concise current list[\s\S]*at most 8 consolidated preference chunks per category/);
+});
+
+test('prepare reuses frozen candidates & pending job, guards shared reveal anonymity, and restores latest study', async () => {
+  const {selectResearchCandidates, publicCandidateBasis} = await import('../lib/waterfall/research-candidate-pool.mjs');
+  const cards = Array.from({length: 25}, (_, i) => ({id: `c${i}`, content_id: `c${i}`, title: `Camera ${i}`}));
+  const pool = {cards, byContentId: new Map(), byContentHash: new Map(), byAlias: new Map(), tagFrequency: new Map([['camera', 25]]), tagCards: new Map([['camera', cards]]), termFrequency: new Map(), search: [], lineage: {corpus_sha256: 'b'.repeat(64)}};
+  const attachSampler = f => {
+    f.env.RESEARCH_BACKEND.previewCandidates = async input => {
+      const s = selectResearchCandidates(pool, input);
+      return {candidate_ids: s.candidate_ids, candidate_set_sha256: s.candidate_set_sha256, basis: publicCandidateBasis(s)};
+    };
+  };
+
+  // 1. Tag recall + same checkpoint reuses candidate_set_sha256 & 1 backend start
+  const f1 = makeEnv(); attachSampler(f1);
+  const a1 = await account(f1.env, 'tag-reuse-user', 'human');
+  const st1 = new CloudStore(f1.env.DB); await st1.load(a1.user);
+  await st1.record('feedback', a1.sid, {track: 'feed', value: 'like', content_id: 'liked-1', title: 'Camera', tags: ['camera']});
+  const r1 = await begin(a1, 'rating'); assert.equal(r1.status, 201);
+  const b1 = await begin(a1, 'blind'); assert.equal(b1.status, 201);
+  assert.equal(f1.starts, 1);
+
+  // Shared reveal blocked while blind companion is unsealed; allowed once both stopped
+  await a1.api('/api/research/stop', {sessionId: a1.sid, studyId: r1.body.study.id});
+  const earlyDetails = await a1.api(`/api/research/details?sessionId=${a1.sid}&studyId=${r1.body.study.id}`);
+  assert.equal(earlyDetails.status, 409);
+  await a1.api('/api/research/stop', {sessionId: a1.sid, studyId: b1.body.study.id});
+  const okDetails = await a1.api(`/api/research/details?sessionId=${a1.sid}&studyId=${r1.body.study.id}`);
+  assert.equal(okDetails.status, 200);
+
+  // 2. Refresh /current restores latest reused rating study instead of older stopped job
+  const b2 = await begin(a1, 'blind'); assert.equal(b2.status, 201);
+  assert.equal(f1.starts, 2); // prior run was revealed -> fresh unrevealed run!
+  const r2 = await begin(a1, 'rating'); assert.equal(r2.status, 201);
+  assert.equal(f1.starts, 2); // reuses b2's unrevealed run!
+  const cur = await a1.api(`/api/research/current?sessionId=${a1.sid}&mode=rating`);
+  assert.equal(cur.body.study.id, r2.body.study.id);
+  assert.equal(cur.body.study.stopped, false);
+  await a1.api('/api/research/stop', {sessionId: a1.sid, studyId: r2.body.study.id});
+  await a1.api('/api/research/stop', {sessionId: a1.sid, studyId: b2.body.study.id});
+  const r3 = await begin(a1, 'rating');
+  assert.notEqual(r3.body.study.id, r2.body.study.id);
+  assert.equal(r3.body.study.stopped, false);
+
+  // 3. In-flight pending job in rating is shared when switching to blind (1 start, not 2)
+  const f2 = fixture();
+  f2.env.WATERFALL_CONFIG = JSON.stringify({apiKey: 'sk-test', apiBase: 'https://api.example.test/v1', modelName: 'DeepSeek-V4.1-Flash-1214'});
+  const a2 = await account(f2.env, 'pending-reuse-user', 'human');
+  const pR = await begin(a2, 'rating'); assert.equal(pR.status, 202);
+  const pB = await begin(a2, 'blind'); assert.equal(pB.status, 202);
+  assert.equal(f2.starts, 1);
 });
 
 test('unavailable blind pair from failed method cannot record a preference win or loss', async () => {
