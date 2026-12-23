@@ -402,3 +402,140 @@ test('four live methods can await networking concurrently without changing resul
  try{assert.equal(started.size,4);}finally{release();}
  const result=await pending;assert.deepEqual(result.methods.map(method=>method.method_id),originalOnline);assert.equal(result.environment.method_scheduling,'parallel');
 });
+
+const sharedPool=()=>{
+ const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ return {cards:frozen,byContentId:new Map(),tagCards:new Map([['camera',frozen.slice(0,30)]]),tagFrequency:new Map([['camera',30]]),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+};
+const sharedInput=()=>{
+ const input=snapshot();
+ input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A',tags:['camera']},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B',tags:['camera']}];
+ return input;
+};
+const sharedRun=async(candidatePool,options)=>{
+ const input=sharedInput(),selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[],'u')});
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,acquireSource:async()=>{throw Error('live source forbidden');},...options});
+ const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+ return {result,selection};
+};
+
+const waterfallReceipt=request=>{
+ const data=JSON.parse(request.messages.at(-1).content),ids=(data.observation?.environment?.candidate_pool||cards).slice(0,5).map(item=>item.id);
+ return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:ids,delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]});
+};
+
+test('ClawRec retries an invalid canonical state and then submits',async()=>{
+ let states=0;
+ const {run}=await setup({methodIds:['waterfall','clawrec'],modelCall:async request=>{
+  let data;try{data=JSON.parse(request.messages.at(-1).content);}catch{}
+  if(data?.stage==='state'){states++;return receipt(states===1?{user_state_md:'',state_updates_md:'Update Packet 1',negative_signals_md:'None'}:{user_state_md:'# User State',state_updates_md:'Update Packet 1',negative_signals_md:'None'});}
+  if(data?.stage==='plan')return receipt({plan_md:'## Display Plan\nPhotography\n## Search Instructions\n### [search-1]\n- Platform: zhihu\n- Query: camera'});
+  if(data?.stage==='curate')return receipt({sections:[{cards:[0,1,2,3,4].map(i=>({title:cards[i].title,source:'知乎',href:cards[i].url,summary:cards[i].summary}))}]});
+  return waterfallReceipt(request);
+ }});
+ const result=await run({snapshot:snapshot(),session:{session_id:'s'},userId:'u',data_origin:'test_only'});
+ const claw=result.methods.find(method=>method.method_id==='clawrec');
+ assert.equal(claw.status,'submitted',claw.error);assert.equal(states,2);
+ assert.ok(claw.trace.some(entry=>entry.phase==='state'&&entry.request.messages[0].content.includes('invalid ClawRec canonical state')));
+});
+
+test('generic Agent retries invalid recommendation indices and then submits',async()=>{
+ let decisions=0;
+ const {run}=await setup({methodIds:['waterfall','generic-agent'],modelCall:async request=>{
+  let data;try{data=JSON.parse(request.messages.at(-1).content);}catch{}
+  if(data?.stage!=='generic-agent')return waterfallReceipt(request);
+  if(!data.input.search_results.length)return receipt({state:'own generic state',queries:[{source:'zhihu',mode:'search',query:'camera'}]});
+  decisions++;
+  return receipt(decisions===1?{state:'own generic state',ordered_indices:[1,1,2,3,4]}:{state:'own generic state',ordered_indices:[1,2,3,4,5]});
+ }});
+ const result=await run({snapshot:snapshot(),session:{session_id:'s'},userId:'u',data_origin:'test_only'});
+ const generic=result.methods.find(method=>method.method_id==='generic-agent');
+ assert.equal(generic.status,'submitted',generic.error);assert.equal(decisions,2);assert.equal(generic.slate.length,5);
+});
+
+test('MARS retries invalid scores and then submits a full ranking',async()=>{
+ const candidatePool=sharedPool();let ranks=0;
+ const {result}=await sharedRun(candidatePool,{methodIds:['waterfall','mars'],pythonCall:async()=>{throw Error('unexpected python');},modelCall:async request=>{
+  const content=request.messages?.at(-1)?.content||'';
+  if(content.startsWith('Derive a complete'))return receipt({preferences:[{id:'p1',category:'topic',statement:'cameras',strength:.5,evidence:1}]});
+  if(content.startsWith('Synthesize preferences'))return receipt({profile:'cameras'});
+  if(content.startsWith('Score each supplied')){
+   ranks++;
+   const payload=JSON.parse(content.slice(content.indexOf('\nINPUT: ')+8));
+   return receipt(ranks===1?{scores:payload.candidates.slice(0,1).map(item=>({id:item.id,score:1}))}:{scores:payload.candidates.map(item=>({id:item.id,score:1}))});
+  }
+  return waterfallReceipt(request);
+ }});
+ const mars=result.methods.find(method=>method.method_id==='mars');
+ assert.equal(mars.status,'submitted',mars.error);assert.equal(ranks,2);assert.equal(mars.slate.length,5);
+ assert.ok(mars.trace.some(entry=>entry.phase==='mars_rank'&&entry.request.messages[0].content.includes('invalid scores')));
+});
+
+test('transient model HTTP failures retry while authentication failures stop immediately',async()=>{
+ let waterfallCalls=0,authCalls=0;
+ const candidatePool=sharedPool();
+ const recovered=await sharedRun(candidatePool,{methodIds:['waterfall','clawrec'],pythonCall:async operation=>{if(operation==='packets')return {packets:'## Update Packet 1'};throw Error('unexpected python');},modelCall:async request=>{
+  let data;try{data=JSON.parse(request.messages.at(-1).content);}catch{}
+  if(data?.stage==='state')return receipt({user_state_md:'# User State',state_updates_md:'Update Packet 1',negative_signals_md:'None'});
+  if(data?.stage==='plan')return receipt({plan_md:'## Display Plan\nUse supplied candidates only'});
+  if(data?.stage==='curate')return receipt({sections:[{cards:data.input.candidates.slice(0,5).map(item=>({title:item.title,source:item.source,href:item.url,summary:item.summary}))}]});
+  waterfallCalls++;
+  if(waterfallCalls===1)throw Error('model_http_502');
+  return waterfallReceipt(request);
+ }});
+ const waterfall=recovered.result.methods.find(method=>method.method_id==='waterfall');
+ assert.equal(waterfall.status,'submitted',waterfall.error);assert.equal(waterfallCalls,2);
+ assert.deepEqual(waterfall.trace.filter(entry=>entry.phase==='unified_model').map(entry=>entry.attempt),[1,2]);
+ const denied=await sharedRun(candidatePool,{methodIds:['waterfall','clawrec'],pythonCall:async operation=>{if(operation==='packets')return {packets:'## Update Packet 1'};throw Error('unexpected python');},modelCall:async request=>{
+  let data;try{data=JSON.parse(request.messages.at(-1).content);}catch{}
+  if(data?.stage)return receipt(data.stage==='state'?{user_state_md:'# User State',state_updates_md:'Update Packet 1',negative_signals_md:'None'}:data.stage==='plan'?{plan_md:'## Display Plan\nUse supplied candidates only'}:{sections:[{cards:data.input.candidates.slice(0,5).map(item=>({title:item.title,source:item.source,href:item.url,summary:item.summary}))}]});
+  authCalls++;throw Error('model_http_401');
+ }});
+ const failed=denied.result.methods.find(method=>method.method_id==='waterfall');
+ assert.equal(failed.status,'failed');assert.match(failed.error,/model_http_401/);assert.equal(authCalls,1);
+});
+
+test('Python bridge retries an invalid i2Agent ranking and keeps a later valid permutation',()=>{
+ const values={recommend_content:'synthetic choice',profile:'synthetic profile',knowledge:'synthetic knowledge',dynamic_interest:'synthetic interest',dynamic_profile:'synthetic profile',rerank_list:[2,1],explanation:['synthetic transport only']};
+ const input={operation:'i2agent',history:[{id:'h1',title:'first',description:'',review:''},{id:'h2',title:'second',description:'',review:''}],candidates:[{id:'c1',title:'one',description:''},{id:'c2',title:'two',description:''}],contrast:{id:'neutral',title:'neutral',description:''},instruction:'Synthetic test only'};
+ const fields=[['recommend_content'],['profile'],['knowledge'],['dynamic_interest','dynamic_profile']];
+ const responses=[
+  ...fields.map(keys=>({type:'model_response',value:Object.fromEntries(keys.map(key=>[key,values[key]]))})),
+  {type:'model_response',value:{rerank_list:[1,1],explanation:['bad']}},
+  {type:'model_response',value:{rerank_list:[2,1],explanation:['synthetic transport only']}}
+ ];
+ const result=spawnSync('python3',[resolve(here,'../scripts/research-python.py'),researchRoot],{input:[input,...responses].map(x=>JSON.stringify(x)).join('\n')+'\n',encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
+ assert.equal(result.status,0,result.stderr||result.stdout);
+ const outputs=result.stdout.trim().split('\n').map(x=>JSON.parse(x));
+ assert.equal(outputs.filter(x=>x.type==='model_request').length,6);
+ assert.match(outputs.filter(x=>x.type==='model_request').at(-1).request.messages[0].content,/invalid ranking/);
+ assert.deepEqual(outputs.at(-1).value.ordered_item_ids,['c2','c1']);
+});
+
+test('Python bridge retries an invalid RecAgent permutation and then maps the corrected ranking',()=>{
+ const input={operation:'recagent',user_id:'u',decision_id:'research',history:[{id:'h1',title:'Camera A',abstract:''}],candidates:[{id:'c1',title:'one',abstract:''},{id:'c2',title:'two',abstract:''}]};
+ const responses=[{type:'model_response',value:'[1]'},{type:'model_response',value:'[2, 1]'}];
+ const result=spawnSync('python3',[resolve(here,'../scripts/research-python.py'),researchRoot],{input:[input,...responses].map(x=>JSON.stringify(x)).join('\n')+'\n',encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1',TIKTOKEN_CACHE_DIR:resolve(researchRoot,'recagent/cache')}});
+ assert.equal(result.status,0,result.stderr||result.stdout);
+ const outputs=result.stdout.trim().split('\n').map(x=>JSON.parse(x));
+ assert.equal(outputs.filter(x=>x.type==='model_request').length,2);
+ assert.match(outputs.filter(x=>x.type==='model_request').at(-1).request.messages[0].content,/invalid RecAgent full candidate index permutation/);
+ assert.deepEqual(outputs.at(-1).value.ordered_item_ids,['c2','c1']);
+});
+
+test('exhausted invalid rankings stay failed after the bounded retries',()=>{
+ const values={recommend_content:'synthetic choice',profile:'synthetic profile',knowledge:'synthetic knowledge',dynamic_interest:'synthetic interest',dynamic_profile:'synthetic profile'};
+ const input={operation:'i2agent',history:[{id:'h1',title:'first',description:'',review:''},{id:'h2',title:'second',description:'',review:''}],candidates:[{id:'c1',title:'one',description:''},{id:'c2',title:'two',description:''}],contrast:{id:'neutral',title:'neutral',description:''},instruction:'Synthetic test only'};
+ const fields=[['recommend_content'],['profile'],['knowledge'],['dynamic_interest','dynamic_profile']];
+ const responses=[
+  ...fields.map(keys=>({type:'model_response',value:Object.fromEntries(keys.map(key=>[key,values[key]]))})),
+  {type:'model_response',value:{rerank_list:[1,1],explanation:['bad']}},
+  {type:'model_response',value:{rerank_list:[1,1],explanation:['bad']}},
+  {type:'model_response',value:{rerank_list:[1,1],explanation:['bad']}}
+ ];
+ const result=spawnSync('python3',[resolve(here,'../scripts/research-python.py'),researchRoot],{input:[input,...responses].map(x=>JSON.stringify(x)).join('\n')+'\n',encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
+ assert.notEqual(result.status,0);
+ const outputs=result.stdout.trim().split('\n').map(x=>JSON.parse(x));
+ assert.equal(outputs.filter(x=>x.type==='model_request').length,7);
+ assert.match(outputs.at(-1).error,/invalid ranking/);
+});
