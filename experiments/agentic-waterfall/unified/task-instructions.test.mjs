@@ -58,7 +58,8 @@ test('unified >50 fixed-candidate threshold activates candidate_scores regardles
  const u0=JSON.parse(captured[0].messages[1].content),u1=JSON.parse(captured[1].messages[1].content);
  assert.equal(Object.keys(u0.observation.environment.candidate_pool[0])[0],'candidate_index');
  assert.equal(u0.observation.environment.candidate_pool[0].content_hash,undefined);
- assert.equal(u0.context.output_requirements.recommendation_contract.order_field,'candidate_scores');
+ assert.equal(u0.context.output_requirements.recommendation_contract.step,'update_state_only');
+ assert.equal(u1.context.output_requirements.recommendation_contract.order_field,'candidate_scores');
  assert.equal(u0.observation.behavior_events.length,120);
  assert.equal(u1.observation.behavior_events.recent_20_events.length,20);
 });
