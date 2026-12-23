@@ -148,7 +148,7 @@ test('large fixed candidate sets retain all text in a single model ranking',asyn
 test('large direct rankings map original candidate indices without dropping items',async()=>{
  const i=input();i.observation.environment.candidate_pool=Array.from({length:101},(_,n)=>({id:`item-${n}`,title:`item ${n}`,abstract:'x'.repeat(1200)}));
  i.protocol={mode:'fixed_candidates',require_full_ranking:true,top_k:101,max_model_calls:5,max_tool_calls:0,max_acquired_items:0,max_output_tokens:8192};
- const result=await runEpisode(i,{modelCall:async request=>{const {observation:obs,context}=JSON.parse(request.messages[1].content);return {attempt_id:`call-${context.call_index}`,content:JSON.stringify(decision([action(`rank-${context.call_index}`,'recommend',{ordered_candidate_indices:obs.environment.candidate_pool.map(x=>x.candidate_index).reverse(),delivery:'replace_pending'})]))};}});
+ const result=await runEpisode(i,{modelCall:async request=>{const {observation:obs,context}=JSON.parse(request.messages[1].content);const idxs=obs.environment.candidate_pool.map(x=>x.candidate_index);return {attempt_id:`call-${context.call_index}`,content:JSON.stringify(decision([action(`rank-${context.call_index}`,'recommend',{ordered_candidate_indices:context.verification_step?idxs:idxs.reverse(),delivery:'replace_pending'})]))};}});
  assert.equal(result.status,'submitted');assert.equal(new Set(result.ordered_item_ids).size,101);assert.equal(result.ordered_item_ids[0],'item-100');
 });
 test('no acquire and duplicate action IDs fail closed',async()=>{
