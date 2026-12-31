@@ -201,6 +201,37 @@ test('Waterfall and ClawRec may search the frozen pool when the shared sample is
  assert.ok(calls.some(request=>JSON.parse(request.messages.at(-1).content).stage==='generic-agent'&&JSON.parse(request.messages.at(-1).content).input.output_contract.instructions.includes('Do not search')));
 });
 
+test('pool searches and delivered slates skip cards the user already viewed',async()=>{
+ const frozen=Array.from({length:220},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
+ const extra=i=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:i,source_item_id:i,source:'zhihu',title:`摄影教程 ${i}`,summary:'镜头',url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'});
+ const seenCard=extra('seen'),freshCard=extra('fresh');
+ const candidatePool={cards:frozen,byContentId:new Map([[seenCard.content_id,{card:seenCard,tags:[]}],[freshCard.content_id,{card:freshCard,tags:[]}]]),byContentHash:new Map([['seen',{card:seenCard,tags:[]}]]),tagCards:new Map([['camera',frozen.slice(0,30)]]),tagFrequency:new Map([['camera',30]]),termFrequency:new Map(),search:[seenCard,freshCard].map(card=>({card,title:new Set(['摄影','影教','教程']),summary:new Set(['镜头'])})),lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};
+ const searches=[];
+ const modelCall=async request=>{
+  const data=JSON.parse(request.messages.at(-1).content);
+  if(data.stage==='state')return receipt({user_state_md:'# User State',state_updates_md:'Update Packet 1',negative_signals_md:'None'});
+  if(data.stage==='plan')return receipt({plan_md:'## Display Plan\nNeed a closer match\n## Search Instructions\n### [search-1]\n- Platform: zhihu\n- Mode: search\n- Query: 摄影'});
+  if(data.stage==='curate'){const items=data.input.search_results[0].response.items;searches.push(items.map(item=>item.id));return receipt({sections:[{label:'Best',topic:'Shared',cards:[...items,...data.input.candidates].slice(0,5).map(item=>({title:item.title,source:item.source,href:item.url,summary:item.summary}))}]});}
+  if(data.stage==='generic-agent')return receipt({state:'shared state',ordered_indices:[1,2,3,4,5]});
+  const pool=data.observation.environment.candidate_pool,found=pool.filter(item=>item.title.startsWith('摄影教程'));
+  if(!found.length)return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'get',kind:'acquire',arguments:{source_ids:['zhihu'],mode:'search',query:'摄影',limit:8},evidence_refs:[],depends_on:[]}]});
+  searches.push(found.map(item=>item.id));
+  return receipt({decision_id:data.observation.decision_id,actions:[{action_id:'rank',kind:'recommend',arguments:{ordered_item_ids:[...found,...pool.filter(item=>!found.includes(item))].slice(0,5).map(item=>item.id),delivery:'replace_pending'},evidence_refs:[],depends_on:[]}]});
+ };
+ const pythonCall=async(operation,payload)=>{
+  if(operation==='packets')return {packets:'## Update Packet 1'};
+  if(operation==='i2agent')return {ordered_item_ids:payload.candidates.map(item=>item.id),model_calls:5,source_sha256:'author-pin'};
+  throw Error('unexpected operation');
+ };
+ const run=createResearchRunner({researchRoot,config:{model:'synthetic'},catalog:capabilities,candidatePool,modelCall,pythonCall,acquireSource:async()=>{throw Error('live source forbidden');},methodIds:['waterfall','clawrec','i2agent','generic-agent']});
+ const input=snapshot();input.behavior=[{id:'a',type:'open',content_id:'history-a',title:'Camera A',tags:['camera']},{id:'b',type:'feedback',value:'like',content_id:'history-b',title:'Camera B',tags:['camera']},{id:'v',type:'exposure',phase:'end',content_id:'ref-viewed',content_hash:'seen',title:seenCard.title}];
+ const selection=selectResearchCandidates(candidatePool,{user_id:'u',context_hash:'a'.repeat(64),public_input:researchPublicInput(input,[],'u')});
+ assert.ok(!selection.candidate_ids.includes('content:seen'));
+ const result=await run({snapshot:input,history:[],session:{session_id:'s',record_kind:'synthetic'},userId:'u',data_origin:'test_only',context_hash:'a'.repeat(64),frozen_candidates:{candidate_ids:selection.candidate_ids,candidate_set_sha256:selection.candidate_set_sha256}});
+ assert.equal(searches.length,2);assert.ok(searches.every(ids=>ids.includes('content:fresh')&&!ids.includes('content:seen')));
+ for(const id of ['waterfall','clawrec']){const method=result.methods.find(item=>item.method_id===id);assert.equal(method.status,'submitted',method.error);assert.ok(method.slate.some(card=>card.id==='content:fresh'));assert.ok(method.slate.every(card=>card.id!=='content:seen'));}
+});
+
 test('ClawRec runs a search plan longer than 16 instead of rejecting it',async()=>{
  const frozen=Array.from({length:30},(_,i)=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'zhihu',title:`Frozen card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,origin:'frozen_pool',modality:'text'}));
  const candidatePool={cards:frozen,byContentId:new Map(),tagCards:new Map([['camera',frozen.slice(0,10)]]),tagFrequency:new Map([['camera',10]]),termFrequency:new Map(),search:[],lineage:{corpus_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),cards_count:frozen.length,selected_sources:['zhihu']}};

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {publicCandidateBasis,searchDiscoveryPool,selectResearchCandidates} from '../lib/waterfall/research-candidate-pool.mjs';
+import {publicCandidateBasis,searchDiscoveryPool,selectResearchCandidates,viewedResearchIds} from '../lib/waterfall/research-candidate-pool.mjs';
 
 const card=i=>({id:`content:${i}`,content_id:`content:${i}`,content_version_id:`version:${i}`,content_hash:String(i),source_item_id:String(i),source:'test',title:`Card ${i}`,summary:`Summary ${i}`,url:`https://example.com/${i}`,modality:'text',origin:'frozen_pool'});
 
@@ -92,4 +92,17 @@ test('discovery search returns matching frozen cards without padding or seen car
  assert.equal(found.length,1);assert.equal(found[0].content_hash,'pet');assert.deepEqual(found[0].tags,['宠物','狗狗']);
  assert.deepEqual(searchDiscoveryPool(pool,{source:'bilibili',query:'宠物',excludedIds:['content:pet'],limit:10}),[]);
  assert.deepEqual(searchDiscoveryPool(pool,{source:'bilibili',query:'',limit:10}),[]);
+});
+
+test('viewed cards resolve to frozen-pool ids by hash, id, and ref alias',()=>{
+ const pool=fixture();
+ const ids=viewedResearchIds(pool,[
+  {id:'v1',type:'exposure',content_id:'ref-mismatched-2',content_hash:'2'},
+  {id:'v2',type:'open',content_id:'ref-3'},
+  {id:'v3',type:'feedback',value:'like',content_id:'content:9'},
+  {id:'v4',type:'command',text:'摄影'},
+  {id:'v5',type:'return',content_id:'content:10'},
+ ]);
+ assert.ok(ids.includes('content:2')&&ids.includes('content:3')&&ids.includes('content:9'));
+ assert.ok(!ids.includes('content:10'));
 });

@@ -6,7 +6,7 @@ import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {runDemo,demoModelCall} from '../lib/waterfall/unified-demo.mjs';
 import {agentHistoryProfiles,researchPublicInput} from '../lib/waterfall/research-input.mjs';
-import {RESEARCH_SAMPLER_VERSION,searchDiscoveryPool,selectResearchCandidates} from '../lib/waterfall/research-candidate-pool.mjs';
+import {RESEARCH_SAMPLER_VERSION,searchDiscoveryPool,selectResearchCandidates,viewedResearchIds} from '../lib/waterfall/research-candidate-pool.mjs';
 import {emptyState as marsState,retrospective as marsRetrospective,rank as marsRank} from '../../../methods/agentic-waterfall/mars/mars.mjs';
 import {sourceCatalog as configuredSources,acquireSource as liveAcquire} from '../lib/waterfall/sources.mjs';
 
@@ -79,7 +79,7 @@ export function createResearchRunner({researchRoot,config={},sourceConfig,catalo
   const {provided_profile,evidence}=researchPublicInput(snapshot,history,user),public_input={provided_profile,evidence};
   const histories=agentHistoryProfiles(public_input,{behaviorIds:(snapshot.behavior||[]).map(row=>row.id),sessionId,capturedAt:snapshot.captured_at});
   const shared=candidatePool?selectResearchCandidates(candidatePool,{user_id:user,context_hash:context_hash||hash(snapshot),public_input}):null;
-  const excluded=new Set(Array.isArray(excluded_ids)?excluded_ids.filter(id=>typeof id==='string'):[]);
+  const excluded=new Set([...(Array.isArray(excluded_ids)?excluded_ids:[]),...viewedResearchIds(candidatePool,evidence)].filter(id=>typeof id==='string'&&id));
   const slateLimit=Number.isInteger(slate_limit)&&slate_limit>0&&slate_limit<=30?slate_limit:5;
   if(only_method&&!methods.includes(only_method))throw Error('unknown discovery method');
   if(only_method&&shared&&excluded.size){shared.cards=shared.cards.filter(card=>!excluded.has(card.id));shared.candidate_ids=shared.cards.map(card=>card.id);}
@@ -182,7 +182,7 @@ export function createResearchRunner({researchRoot,config={},sourceConfig,catalo
     const capped=Math.min(limit,poolSearchCalls,protocol.max_acquired_items-acquired.size);requests++;
     const entry={phase:'pool_search',call_id:randomUUID(),request:{source,mode,query,limit:capped},status:'running',started_at:new Date().toISOString()};trace.push(entry);persist('tool_start',method,{call:entry});
     try{
-     const items=searchDiscoveryPool(candidatePool,{source,query,modality:content_types,excludedIds:[...acquired.keys()],limit:capped});
+     const items=searchDiscoveryPool(candidatePool,{source,query,modality:content_types,excludedIds:[...acquired.keys(),...excluded],limit:capped});
      for(const item of items){
       if(!item||typeof item.id!=='string'||item.source!==source||typeof item.title!=='string'||typeof item.url!=='string'||!['http:','https:'].includes(new URL(item.url).protocol))throw Error('invalid pool source item');
       const old=acquired.get(item.id);if(old&&old.content_hash&&item.content_hash!==old.content_hash)throw Error('inconsistent pool content snapshot');
@@ -373,7 +373,9 @@ export function createResearchRunner({researchRoot,config={},sourceConfig,catalo
  async function discover(request){
   const method=request?.only_method,limit=Number.isInteger(request?.slate_limit)?request.slate_limit:15;
   if(!methods.includes(method))throw Error('unknown discovery method');
-  const excluded=Array.isArray(request.excluded_ids)?request.excluded_ids.filter(id=>typeof id==='string'):[];
+  const user=request.userId||request.session?.user_id||request.session?.session_id||request.session?.id;
+  const evidence=request.snapshot&&Array.isArray(request.history||[])?researchPublicInput(request.snapshot,request.history||[],user).evidence:[];
+  const excluded=[...(Array.isArray(request.excluded_ids)?request.excluded_ids:[]),...viewedResearchIds(candidatePool,evidence)].filter(id=>typeof id==='string'&&id);
   const key=JSON.stringify([request.userId||request.session?.user_id||'',method,request.context_hash||'']);
   const cached=discoveryPages.get(key);
   if(cached){const slate=unseenResearchSlate(cached.ordered,cached.items,excluded,limit);if(slate.length)return {method_id:method,status:'submitted',slate};discoveryPages.delete(key);}
