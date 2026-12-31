@@ -132,10 +132,19 @@ export function searchDiscoveryPool(pool,{source,query='',modality,excludedIds=[
   .map(item=>({...item.row.card,...(item.tags.length?{tags:[...item.tags]}:{})}));
 }
 
+export function viewedResearchIds(pool,evidence=[]){
+ const ids=new Set();
+ for(const row of (Array.isArray(evidence)?evidence:[]).filter(viewed)){
+  const record=pool?locate(pool,row).record:null;
+  for(const id of [record?.card.content_id,record?.card.id,row.content_id])if(typeof id==='string'&&id)ids.add(id);
+ }
+ return [...ids];
+}
+
 export function selectResearchCandidates(pool,{user_id,context_hash,public_input}={}){
  assert(pool?.cards?.length&&typeof user_id==='string'&&user_id&&/^[a-f0-9]{64}$/i.test(context_hash),'invalid candidate selection input');
  const evidence=public_input?.evidence||[];
- const seen=new Set(evidence.filter(viewed).map(row=>locate(pool,row).record?.card.content_id||row.content_id).filter(Boolean));
+ const seen=new Set(viewedResearchIds(pool,evidence));
  const seed_sha256=sha([user_id,context_hash,pool.lineage.corpus_sha256,RESEARCH_SAMPLER_VERSION]);
  const selected=new Map(),groups=[],basisPositives=[];
  const listed=value=>Array.isArray(value)?value:typeof value==='string'&&value?[value]:[];
